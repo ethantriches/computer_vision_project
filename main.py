@@ -15,22 +15,22 @@ while cap.isOpened():
     left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR = get_iris_positions(frame, landmarker)
 
     if left and right:
-        cv2.circle(frame, left,  4, (0, 255, 0), -1)
-        cv2.circle(frame, right, 4, (0, 255, 0), -1)
-        print(f"Left iris: {left} | Right iris: {right}")
-        
+        cv2.circle(frame, left,  5, (0, 255, 0),   -1)  # left iris center - green
+        cv2.circle(frame, right, 5, (0, 255, 0),   -1)  # right iris center - green
+
         center_L = left
         center_R = right
-        
+
         norm_L = normalise_iris(left,  lcL, rcL, topL, botL)
         norm_R = normalise_iris(right, lcR, rcR, topR, botR)
-        
-        print(f"norm_L: {norm_L}, norm_R: {norm_R}")
+
+        print(f"norm_l:{norm_L}  norm_r:{norm_R}")
 
         pitch_L = calculate_pitch(norm_L[1])
         pitch_R = calculate_pitch(norm_R[1])
         yaw_L   = calculate_yaw(norm_L[0])
         yaw_R   = calculate_yaw(norm_R[0])
+        
 
         length = 50
 

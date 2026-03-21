@@ -17,14 +17,17 @@ if not os.path.exists(MODEL_PATH):
     print("Done.")
 
 # Iris indices
-LEFT_IRIS  = [474, 475, 476, 477]
-RIGHT_IRIS = [469, 470, 471, 472]
+# Person's LEFT eye (appears on RIGHT side of image)
+LEFT_IRIS    = [474, 475, 476, 477]
+LEFT_CORNER  = (263, 362)
+LEFT_TOP     = 386   # left eye upper lid
+LEFT_BOTTOM  = 374   # left eye lower lid
 
-LEFT_CORNER  = (33,  133)  # left corner, right corner of left eye
-RIGHT_CORNER = (362, 263)  # left corner, right corner of right eye
-
-LEFT_TOP,  LEFT_BOTTOM  = 159, 145
-RIGHT_TOP, RIGHT_BOTTOM = 386, 374
+# Person's RIGHT eye (appears on LEFT side of image)
+RIGHT_IRIS   = [469, 470, 471, 472]
+RIGHT_CORNER = (33, 133)
+RIGHT_TOP    = 159   # right eye upper lid
+RIGHT_BOTTOM = 145   # right eye lower lid
 
 def make_landmarker():
     base_opts = python.BaseOptions(model_asset_path=MODEL_PATH)
