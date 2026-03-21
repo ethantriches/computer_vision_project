@@ -1,5 +1,8 @@
 import cv2
+import numpy as np
+
 from src.landmarks import make_landmarker, get_iris_positions
+from src.gaze import normalise_iris, calculate_pitch, calculate_yaw
 
 landmarker = make_landmarker()
 cap = cv2.VideoCapture(0)
@@ -9,12 +12,37 @@ while cap.isOpened():
     if not ok:
         break
 
-    left, right = get_iris_positions(frame, landmarker)
+    left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR = get_iris_positions(frame, landmarker)
 
     if left and right:
         cv2.circle(frame, left,  4, (0, 255, 0), -1)
         cv2.circle(frame, right, 4, (0, 255, 0), -1)
         print(f"Left iris: {left} | Right iris: {right}")
+        
+        center_L = left
+        center_R = right
+        
+        norm_L = normalise_iris(left,  lcL, rcL, topL, botL)
+        norm_R = normalise_iris(right, lcR, rcR, topR, botR)
+        
+        print(f"norm_L: {norm_L}, norm_R: {norm_R}")
+
+        pitch_L = calculate_pitch(norm_L[1])
+        pitch_R = calculate_pitch(norm_R[1])
+        yaw_L   = calculate_yaw(norm_L[0])
+        yaw_R   = calculate_yaw(norm_R[0])
+
+        length = 50
+
+        # End points in pixel space, starting from iris center
+        end_L = (int(center_L[0] + length * np.sin(yaw_L)),
+                int(center_L[1] - length * np.sin(pitch_L)))
+
+        end_R = (int(center_R[0] + length * np.sin(yaw_R)),
+                int(center_R[1] - length * np.sin(pitch_R)))
+
+        cv2.arrowedLine(frame, (int(center_L[0]), int(center_L[1])), end_L, (0, 0, 255), 2)
+        cv2.arrowedLine(frame, (int(center_R[0]), int(center_R[1])), end_R, (0, 0, 255), 2)
 
     cv2.imshow('Gaze', frame)
     if cv2.waitKey(1) & 0xFF == ord('q'):
