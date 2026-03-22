@@ -11,6 +11,8 @@ def normalise_iris(iris_center, eye_left_corner, eye_right_corner, eye_top, eye_
     if eye_height < eye_width * 0.15:  # typical open eye is ~0.25-0.4 ratio
         return None  # signal "eye closed"
     
+    # we take the minimum to ensure that we have a reference point that does not change
+    #based on the position of the face
     ref_x  = min(eye_left_corner[0], eye_right_corner[0])
     ref_y  = min(eye_top[1], eye_bottom[1])
     norm_x = (iris_center[0] - ref_x) / (eye_width  / 2) - 1

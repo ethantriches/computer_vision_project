@@ -23,6 +23,9 @@ while cap.isOpened():
 
         norm_L = normalise_iris(left,  lcL, rcL, topL, botL)
         norm_R = normalise_iris(right, lcR, rcR, topR, botR)
+        
+        if norm_L == None or norm_R == None:
+            continue
 
         print(f"norm_l:{norm_L}  norm_r:{norm_R}")
 
