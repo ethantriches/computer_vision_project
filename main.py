@@ -4,8 +4,8 @@ import numpy as np
 from src.landmarks import make_landmarker, get_iris_positions
 from src.gaze import normalise_iris, calculate_pitch, calculate_yaw
 
-landmarker = make_landmarker()
 cap = cv2.VideoCapture(0)
+landmarker = make_landmarker()
 
 while cap.isOpened():
     ok, frame = cap.read()
