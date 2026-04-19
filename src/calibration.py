@@ -1,162 +1,161 @@
 import cv2
-import mediapipe as mp
-import utility
-import urllib.request
-import os
 import numpy as np
 import os
 
-MODEL_PATH = "face_landmarker.task"
+from . import utility
+from .landmarks import get_iris_positions
+from .gaze import normalise_iris, calculate_pitch, calculate_yaw
 
-# Download model if not present
-if not os.path.exists(MODEL_PATH):
-    print("Downloading face landmarker model...")
-    urllib.request.urlretrieve(
-        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-        MODEL_PATH
-    )
-    print("Done.")
-
-# Iris indices
-# Person's LEFT eye (appears on RIGHT side of image)
+# Iris landmark indices
 LEFT_IRIS    = [474, 475, 476, 477]
 LEFT_CORNER  = (263, 362)
-LEFT_TOP     = 386   # left eye upper lid
-LEFT_BOTTOM  = 374   # left eye lower lid
+LEFT_TOP     = 386
+LEFT_BOTTOM  = 374
 
-# Person's RIGHT eye (appears on LEFT side of image)
 RIGHT_IRIS   = [469, 470, 471, 472]
 RIGHT_CORNER = (33, 133)
-RIGHT_TOP    = 159   # right eye upper lid
-RIGHT_BOTTOM = 145   # right eye lower lid
+RIGHT_TOP    = 159
+RIGHT_BOTTOM = 145
 
-# Screen dimensions (for normalization reference)
 SCREEN_WIDTH, SCREEN_HEIGHT = utility.get_screen_resolution()
 
-# Calibration parameters
-FRAME_TO_SKIP = 10 # Number of frames to skip before taking a calibration sample
-FRAME_TO_COLLECT = 50 # Number of frames to collect for calibration
+FRAME_TO_SKIP    = 10
+FRAME_TO_COLLECT = 50
 
-LIST_OF_POINTS = [[0.1, 0.1], [0.5, 0.1], [0.9, 0.1], [0.1, 0.5], [0.5, 0.5], [0.9, 0.5], [0.1, 0.9], [0.5, 0.9], [0.9, 0.9]]
+LIST_OF_POINTS = [
+    [0.1, 0.1], [0.5, 0.1], [0.9, 0.1],
+    [0.1, 0.5], [0.5, 0.5], [0.9, 0.5],
+    [0.1, 0.9], [0.5, 0.9], [0.9, 0.9],
+]
+POINTS_FOR_CALIBRATION = np.array(LIST_OF_POINTS, dtype=np.float32)
 
-POINTS_FOR_CALIBRATION = np.array(LIST_OF_POINTS, dtype = np.float32)
 
-def to_pixel_coordinates(norm_x, norm_y):
-    pixel_x = int(norm_x * SCREEN_WIDTH)
-    pixel_y = int(norm_y * SCREEN_HEIGHT)
-    return pixel_x, pixel_y
+def _to_pixel(norm_x, norm_y):
+    return int(norm_x * SCREEN_WIDTH), int(norm_y * SCREEN_HEIGHT)
 
-if __name__ == "__main__":
-    from landmarks import make_landmarker, get_iris_positions
-    from gaze import normalise_iris, calculate_pitch, calculate_yaw
 
-    landmarker = make_landmarker()
-    cap = cv2.VideoCapture(0)
-    
+def _gaze_from_frame(frame, landmarker):
+    """Return (gaze_x, gaze_y) in radians, or None if detection failed."""
+    left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR = get_iris_positions(frame, landmarker)
+    if not (left and right):
+        return None
+    norm_L = normalise_iris(left,  lcL, rcL, topL, botL)
+    norm_R = normalise_iris(right, lcR, rcR, topR, botR)
+    if norm_L is None or norm_R is None:
+        return None
+    gaze_x = (calculate_yaw(norm_L[0])   + calculate_yaw(norm_R[0]))   / 2
+    gaze_y = (calculate_pitch(norm_L[1]) + calculate_pitch(norm_R[1])) / 2
+    return gaze_x, gaze_y
+
+
+def run_calibration(landmarker, cap):
+    """
+    9-point calibration loop.
+    Press 's' to start, 'q' to quit.
+    Returns the computed homography matrix H, or None if not completed.
+    """
     calibration_matrix = np.zeros((len(LIST_OF_POINTS), 2), dtype=np.float32)
-    calibrating = False
-    current_point = 0
-    collecting = False
+    calibrating        = False
+    current_point      = 0
+    collecting         = False
     collect_frame_count = 0
+    H = None
+
+    print("Calibration: press 's' to start, 'q' to quit.")
 
     while cap.isOpened():
         ok, frame = cap.read()
         if not ok:
             break
-        
+
         canvas = np.zeros((SCREEN_HEIGHT, SCREEN_WIDTH, 3), dtype=np.uint8)
-        
-        left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR = get_iris_positions(frame, landmarker)
+        gaze = _gaze_from_frame(frame, landmarker)
 
-        if left and right:
-            cv2.circle(frame, left,  5, (0, 255, 0),   -1)  # left iris center - green
-            cv2.circle(frame, right, 5, (0, 255, 0),   -1)  # right iris center - green
+        if gaze and calibrating and current_point < len(LIST_OF_POINTS):
+            gaze_x, gaze_y = gaze
+            target = _to_pixel(*LIST_OF_POINTS[current_point])
+            cv2.circle(canvas, target, 10, (255, 0, 0), -1)
 
-            center_L = left
-            center_R = right
+            if collecting:
+                if collect_frame_count < FRAME_TO_SKIP:
+                    collect_frame_count += 1
+                elif collect_frame_count < FRAME_TO_SKIP + FRAME_TO_COLLECT:
+                    calibration_matrix[current_point] += np.array([gaze_x, gaze_y])
+                    collect_frame_count += 1
+                elif collect_frame_count == FRAME_TO_SKIP + FRAME_TO_COLLECT:
+                    calibration_matrix[current_point] /= FRAME_TO_COLLECT
+                    current_point += 1
+                    collect_frame_count = 0
 
-            norm_L = normalise_iris(left,  lcL, rcL, topL, botL)
-            norm_R = normalise_iris(right, lcR, rcR, topR, botR)
-            
-            if norm_L == None or norm_R == None:
-                continue
-
-            pitch_L = calculate_pitch(norm_L[1])
-            pitch_R = calculate_pitch(norm_R[1])
-            yaw_L   = calculate_yaw(norm_L[0])
-            yaw_R   = calculate_yaw(norm_R[0])
-
-            length = 50
-
-            # End points in pixel space, starting from iris center
-            end_L = (int(center_L[0] + length * np.sin(yaw_L)),
-                    int(center_L[1] - length * np.sin(pitch_L)))
-
-            end_R = (int(center_R[0] + length * np.sin(yaw_R)),
-                    int(center_R[1] - length * np.sin(pitch_R)))
-
-            cv2.arrowedLine(canvas, (int(center_L[0]), int(center_L[1])), end_L, (0, 0, 255), 2)
-            cv2.arrowedLine(canvas, (int(center_R[0]), int(center_R[1])), end_R, (0, 0, 255), 2)
-            
-            gaze_x = (yaw_L + yaw_R) / 2
-            gaze_y = (pitch_L + pitch_R) / 2
-            
-            if calibrating and current_point < len(LIST_OF_POINTS):
-            
-                # draw current target dot
-                target = to_pixel_coordinates(LIST_OF_POINTS[current_point][0],
-                                                LIST_OF_POINTS[current_point][1])
-            
-                cv2.circle(canvas, target, 10, (255, 0, 0), -1)
-
-                # collect frames
-                if collecting:
-                    if collect_frame_count < FRAME_TO_SKIP:
-                        collect_frame_count += 1  # skip settling frames
-                        
-                    elif collect_frame_count < FRAME_TO_SKIP + FRAME_TO_COLLECT:
-                        calibration_matrix[current_point] += np.array([gaze_x, gaze_y])
-                        collect_frame_count += 1
-                        
-                    elif collect_frame_count == FRAME_TO_SKIP + FRAME_TO_COLLECT:
-                        
-                        calibration_matrix[current_point] /= FRAME_TO_COLLECT  # average
-                        current_point += 1
-                        collect_frame_count = 0
-                        # collecting stays True → immediately starts next poin
-                
-                if current_point == len(LIST_OF_POINTS):
-                    calibrating = False
-                    collecting = False
-                    print("Calibration complete!")
-                    print("Calibration matrix (gaze_x, gaze_y) for each target point:")
-                    if not os.path.exists("data/calibration"):
-                        os.makedirs("data/calibration")
-                    np.save("data/calibration/calibration_matrix.npy", calibration_matrix)
-                    
-                    # Use OpenCV's findHomography to compute the homography matrix
-                    H, _ = cv2.findHomography(calibration_matrix, POINTS_FOR_CALIBRATION)
-                    
-                    np.save("data/calibration/homography.npy", H)
-                    print("Calibration complete! Homography saved.")
+            if current_point == len(LIST_OF_POINTS):
+                calibrating = False
+                collecting  = False
+                os.makedirs("data/calibration", exist_ok=True)
+                np.save("data/calibration/calibration_matrix.npy", calibration_matrix)
+                H, _ = cv2.findHomography(calibration_matrix, POINTS_FOR_CALIBRATION)
+                np.save("data/calibration/homography.npy", H)
+                print("Calibration complete! Homography saved to data/calibration/homography.npy")
 
         cv2.imshow('Calibration', canvas)
         key = cv2.waitKey(1) & 0xFF
 
-        if key == ord('s'):       # start calibration
-            calibrating = True
-            current_point = 0
-            collecting = True  # start collecting for first point immediately
+        if key == ord('s'):
+            calibrating         = True
+            current_point       = 0
+            collecting          = True
+            collect_frame_count = 0
+            calibration_matrix  = np.zeros((len(LIST_OF_POINTS), 2), dtype=np.float32)
+            print("Calibration started.")
 
         if key == ord('c') and calibrating and not collecting:
-            collecting = True  # user confirms they are fixating → start collecting
+            collecting          = True
             collect_frame_count = 0
 
-        if key == ord('q'):     # end calibration
+        if key == ord('q'):
             break
-            
+
         if cv2.getWindowProperty('Calibration', cv2.WND_PROP_VISIBLE) < 1:
             break
 
-    cap.release()
+    cv2.destroyAllWindows()
+    return H
+
+
+def test_homography(landmarker, cap):
+    """
+    Live homography test: draws a green dot on screen at the predicted gaze position.
+    Requires data/calibration/homography.npy to exist (run calibration first).
+    Press 'q' to quit.
+    """
+    homography_path = "data/calibration/homography.npy"
+    if not os.path.exists(homography_path):
+        print("No homography found. Run calibration first (--mode calibrate).")
+        return
+
+    H = np.load(homography_path)
+    print("Homography test: look around and verify the dot follows your gaze. Press 'q' to quit.")
+
+    while cap.isOpened():
+        ok, frame = cap.read()
+        if not ok:
+            break
+
+        canvas = np.zeros((SCREEN_HEIGHT, SCREEN_WIDTH, 3), dtype=np.uint8)
+        gaze = _gaze_from_frame(frame, landmarker)
+
+        if gaze:
+            gaze_x, gaze_y = gaze
+            gaze_pt   = np.array([[[gaze_x, gaze_y]]], dtype=np.float32)
+            screen_pt = cv2.perspectiveTransform(gaze_pt, H)[0][0]
+
+            px = int(np.clip(screen_pt[0], 0.0, 1.0) * SCREEN_WIDTH)
+            py = int(np.clip(screen_pt[1], 0.0, 1.0) * SCREEN_HEIGHT)
+            cv2.circle(canvas, (px, py), 20, (0, 255, 0), -1)
+
+        cv2.imshow('Homography Test', canvas)
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+        if cv2.getWindowProperty('Homography Test', cv2.WND_PROP_VISIBLE) < 1:
+            break
+
     cv2.destroyAllWindows()
