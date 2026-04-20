@@ -23,3 +23,4 @@ def compute_mean_error(distances) -> float:
     if distances.size == 0:
         return 0.0
     return float(np.mean(distances))
+

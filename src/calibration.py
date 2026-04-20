@@ -8,6 +8,7 @@ Keys:
 """
 
 import os
+import time
 import cv2
 import numpy as np
 from scipy.stats import trim_mean
@@ -16,12 +17,17 @@ from src import utility
 from src.landmarks import make_landmarker, get_iris_positions
 from src.gaze import extract_gaze_features
 from src.regression import fit_polynomial, apply_polynomial, save_coefficients
+from src.OneEuroFilter import OneEuroFilter
 
 
 SCREEN_WIDTH, SCREEN_HEIGHT = utility.get_screen_resolution()
 
 FRAME_TO_SKIP = 10
-FRAME_TO_COLLECT = 50
+FRAME_TO_COLLECT = 90
+
+_FREQ = 30.0
+_MIN_CUTOFF = 1.0
+_BETA = 0.007
 
 LIST_OF_POINTS = [
     [0.1, 0.1], [0.5, 0.1], [0.9, 0.1],
@@ -48,6 +54,11 @@ def main():
     feature_sums = np.zeros((len(LIST_OF_POINTS), 4), dtype=np.float64)
     feature_samples = [[] for _ in range(len(LIST_OF_POINTS))]
 
+    filt_left_x  = OneEuroFilter(freq=_FREQ, mincutoff=_MIN_CUTOFF, beta=_BETA)
+    filt_left_y  = OneEuroFilter(freq=_FREQ, mincutoff=_MIN_CUTOFF, beta=_BETA)
+    filt_right_x = OneEuroFilter(freq=_FREQ, mincutoff=_MIN_CUTOFF, beta=_BETA)
+    filt_right_y = OneEuroFilter(freq=_FREQ, mincutoff=_MIN_CUTOFF, beta=_BETA)
+
     calibrating = False
     collecting = False
     current_point = 0
@@ -72,6 +83,9 @@ def main():
 
         features = None
         if left is not None and right is not None:
+            t = time.time()
+            left  = (filt_left_x (left[0],  t), filt_left_y (left[1],  t))
+            right = (filt_right_x(right[0], t), filt_right_y(right[1], t))
             features = extract_gaze_features(
                 left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR
             )

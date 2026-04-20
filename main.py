@@ -16,13 +16,23 @@ import os
 import time
 import cv2
 import numpy as np
-from collections import deque
-from scipy.signal import savgol_filter
 
 from src import utility, plots, statistics
 from src.landmarks import make_landmarker, get_iris_positions
 from src.gaze import extract_gaze_features, normalise_iris, calculate_pitch, calculate_yaw
 from src.regression import load_coefficients, apply_polynomial
+from src.OneEuroFilter import OneEuroFilter
+
+
+# One filter per scalar channel: x and y for each iris = 4 total
+FREQ = 30.0  # initial estimate; will self-correct from timestamps
+MIN_CUTOFF = 1.0
+BETA = 0.007
+
+filt_left_x  = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
+filt_left_y  = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
+filt_right_x = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
+filt_right_y = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
 
 
 DEBUG = False
@@ -46,7 +56,7 @@ STIMULUS_POSITIONS = [
 
 ERROR_THRESHOLD_PX = 200
 SETTLE_FRAMES = 60
-SMOOTH_WINDOW = 5 #for Savitzky-Golay filter (must be odd and <= number of samples)
+IVT_VELOCITY_THRESHOLD = 40  # px/frame — below this is a fixation
 
 
 def main():
@@ -66,7 +76,10 @@ def main():
     gathering_frame_count = 0
     current_stimulus = 0
     settle_frames_remaining = 0
-    x_buffer = deque(maxlen=SMOOTH_WINDOW)
+
+    prev_x = None
+    fixation_sum = 0.0
+    fixation_count = 0
 
     cv2.namedWindow('Webcam', cv2.WINDOW_NORMAL)
 
@@ -87,18 +100,28 @@ def main():
         px, py = None, None
 
         if left is not None and right is not None:
+            t = time.time()
+            left  = (filt_left_x (left[0],  t), filt_left_y (left[1],  t))
+            right = (filt_right_x(right[0], t), filt_right_y(right[1], t))
+
             features = extract_gaze_features(
                 left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR
             )
             if features is not None:
                 raw_x = apply_polynomial(features, coeffs_x)
-                x_buffer.append(raw_x)
-                if len(x_buffer) == SMOOTH_WINDOW:
-                    smoothed = savgol_filter(list(x_buffer), SMOOTH_WINDOW, 2)
-                    mapped_x = smoothed[-1]
+
+                velocity = abs(raw_x - prev_x) if prev_x is not None else 0.0
+                prev_x = raw_x
+                if velocity < IVT_VELOCITY_THRESHOLD:
+                    fixation_sum += raw_x
+                    fixation_count += 1
+                    output_x = fixation_sum / fixation_count
                 else:
-                    mapped_x = raw_x
-                px, py = int(mapped_x), SCREEN_HEIGHT // 2
+                    fixation_sum = raw_x
+                    fixation_count = 1
+                    output_x = raw_x
+
+                px, py = int(output_x), SCREEN_HEIGHT // 2
 
                 if CALIBRATION_TEST and settle_frames_remaining == 0:
                     target = STIMULUS_POSITIONS[current_stimulus]
@@ -138,10 +161,12 @@ def main():
                                  int(left[1] - length * np.sin(pitch_L)))
                         end_R = (int(right[0] + length * np.sin(yaw_R)),
                                  int(right[1] - length * np.sin(pitch_R)))
-                        cv2.arrowedLine(frame, left, end_L, (0, 0, 255), 2)
-                        cv2.arrowedLine(frame, right, end_R, (0, 0, 255), 2)
-                        cv2.circle(frame, left, 5, (0, 255, 0), -1)
-                        cv2.circle(frame, right, 5, (0, 255, 0), -1)
+                        left_pt  = (int(left[0]),  int(left[1]))
+                        right_pt = (int(right[0]), int(right[1]))
+                        cv2.arrowedLine(frame, left_pt,  end_L, (0, 0, 255), 2)
+                        cv2.arrowedLine(frame, right_pt, end_R, (0, 0, 255), 2)
+                        cv2.circle(frame, left_pt,  5, (0, 255, 0), -1)
+                        cv2.circle(frame, right_pt, 5, (0, 255, 0), -1)
 
         if CALIBRATION_TEST:
             if settle_frames_remaining > 0:
