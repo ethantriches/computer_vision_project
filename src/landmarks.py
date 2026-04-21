@@ -1,5 +1,15 @@
+"""MediaPipe landmark extraction and head pose estimation.
+
+get_iris_positions returns both the iris/eye landmarks (as before) and
+the head pose angles (yaw, pitch, roll) in radians, extracted from
+MediaPipe's facial transformation matrix. Having everything come from a
+single detection call per frame keeps compute down and guarantees that
+the iris features and pose features describe the same moment.
+"""
+
 import cv2
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import urllib.request
@@ -35,16 +45,40 @@ def make_landmarker():
     opts = vision.FaceLandmarkerOptions(
         base_options=base_opts,
         output_face_blendshapes=False,
-        output_facial_transformation_matrixes=False,
+        output_facial_transformation_matrixes=True,   # required for head pose
         num_faces=1,
     )
     return vision.FaceLandmarker.create_from_options(opts)
 
 
-def get_iris_positions(frame, landmarker):
-    """Return iris centers and eye reference points for both eyes.
+def _extract_euler_angles(R3x3):
+    """Extract (yaw, pitch, roll) in radians from a 3x3 rotation matrix.
 
-    Returns a 10-tuple of Nones if no face is detected.
+    Conventions used by MediaPipe's face transformation matrix:
+      - yaw:   rotation around vertical axis   (head shaking "no")
+      - pitch: rotation around horizontal axis (head nodding "yes")
+      - roll:  rotation around forward axis    (head tilting sideways)
+
+    Gimbal lock (pitch near ±90°) is not handled — the user is seated at
+    a webcam and will never hit it.
+    """
+    R = R3x3
+    yaw   = float(np.arctan2(-R[2, 0], np.sqrt(R[0, 0] ** 2 + R[1, 0] ** 2)))
+    pitch = float(np.arctan2(R[2, 1], R[2, 2]))
+    roll  = float(np.arctan2(R[1, 0], R[0, 0]))
+    return yaw, pitch, roll
+
+
+def get_iris_positions(frame, landmarker):
+    """Run MediaPipe on a frame and return iris/eye landmarks + head pose.
+
+    Returns a 13-tuple:
+        (left_iris, right_iris,
+         lcL, rcL, lcR, rcR,
+         topL, botL, topR, botR,
+         yaw, pitch, roll)
+
+    All Nones if no face is detected.
     """
     h, w = frame.shape[:2]
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -52,7 +86,7 @@ def get_iris_positions(frame, landmarker):
     result = landmarker.detect(mp_image)
 
     if not result.face_landmarks:
-        return (None,) * 10
+        return (None,) * 13
 
     lm = result.face_landmarks[0]
 
@@ -74,6 +108,13 @@ def get_iris_positions(frame, landmarker):
     top_R = (int(lm[RIGHT_TOP].x * w), int(lm[RIGHT_TOP].y * h))
     bot_R = (int(lm[RIGHT_BOTTOM].x * w), int(lm[RIGHT_BOTTOM].y * h))
 
+    # Head pose from the face transformation matrix, if available.
+    yaw, pitch, roll = None, None, None
+    if result.facial_transformation_matrixes:
+        M = result.facial_transformation_matrixes[0]
+        yaw, pitch, roll = _extract_euler_angles(M[:3, :3])
+
     return (left_centre, right_centre,
             left_corner_L, right_corner_L, left_corner_R, right_corner_R,
-            top_L, bot_L, top_R, bot_R)
+            top_L, bot_L, top_R, bot_R,
+            yaw, pitch, roll)

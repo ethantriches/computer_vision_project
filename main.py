@@ -10,6 +10,14 @@ Keys:
     c - toggle CALIBRATION_TEST (cycles stimuli and measures error)
     n - next stimulus in CALIBRATION_TEST mode
     f - toggle FIXATION_TEST (single centre fixation point)
+
+Pipeline:
+    frame -> MediaPipe -> iris landmarks + head pose angles
+           -> OneEuro filter on iris coords AND on head pose angles
+              (filters must match calibration exactly)
+           -> extract 7D feature (lx, ly, rx, ry, yaw, pitch, roll)
+           -> ridge model -> raw screen_x
+           -> I-VT fixation snap -> output_x
 """
 
 import os
@@ -20,19 +28,24 @@ import numpy as np
 from src import utility, plots, statistics
 from src.landmarks import make_landmarker, get_iris_positions
 from src.gaze import extract_gaze_features, normalise_iris, calculate_pitch, calculate_yaw
-from src.regression import load_coefficients, apply_polynomial
+from src.regression import load_model, apply_ridge
 from src.OneEuroFilter import OneEuroFilter
 
 
-# One filter per scalar channel: x and y for each iris = 4 total
-FREQ = 30.0  # initial estimate; will self-correct from timestamps
+# OneEuro filter parameters (must match calibration.py).
+FREQ = 30.0              # initial estimate; filter self-corrects from timestamps
 MIN_CUTOFF = 1.0
 BETA = 0.007
 
+# Iris coordinate filters (2 per eye = 4 total).
 filt_left_x  = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
 filt_left_y  = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
 filt_right_x = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
 filt_right_y = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
+# Head pose filters — MUST be present so runtime features match calibration.
+filt_yaw   = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
+filt_pitch = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
+filt_roll  = OneEuroFilter(freq=FREQ, mincutoff=MIN_CUTOFF, beta=BETA)
 
 
 DEBUG = False
@@ -57,13 +70,14 @@ STIMULUS_POSITIONS = [
 ERROR_THRESHOLD_PX = 200
 SETTLE_FRAMES = 60
 IVT_VELOCITY_THRESHOLD = 40  # px/frame — below this is a fixation
+FIXATION_COUNT_CAP = 60      # keep running mean responsive on long fixations
 
 
 def main():
     cap = cv2.VideoCapture(0)
     landmarker = make_landmarker()
 
-    coeffs_x = load_coefficients("data/calibration/poly_coeffs.npz")
+    model = load_model("data/calibration/poly_coeffs.npz")
 
     global DEBUG, GATHERING_DATA, CALIBRATION_TEST, FIXATION_TEST
 
@@ -95,26 +109,41 @@ def main():
 
         (left, right,
          lcL, rcL, lcR, rcR,
-         topL, botL, topR, botR) = get_iris_positions(frame, landmarker)
+         topL, botL, topR, botR,
+         yaw, pitch, roll) = get_iris_positions(frame, landmarker)
 
         px, py = None, None
 
-        if left is not None and right is not None:
+        if left is not None and right is not None and yaw is not None:
             t = time.time()
+            # Filter iris pixel coordinates.
             left  = (filt_left_x (left[0],  t), filt_left_y (left[1],  t))
             right = (filt_right_x(right[0], t), filt_right_y(right[1], t))
 
-            features = extract_gaze_features(
+            gaze_feats = extract_gaze_features(
                 left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR
             )
-            if features is not None:
-                raw_x = apply_polynomial(features, coeffs_x)
+            features = None
+            if gaze_feats is not None:
+                # Filter head pose angles to match calibration's processing.
+                f_yaw   = filt_yaw  (yaw,   t)
+                f_pitch = filt_pitch(pitch, t)
+                f_roll  = filt_roll (roll,  t)
+                features = np.append(gaze_feats, [f_yaw, f_pitch, f_roll])
 
+            if features is not None:
+                raw_x = apply_ridge(features, model)
+
+                # I-VT fixation snap: smooth the output when the gaze is
+                # nearly stationary, pass through during saccades.
                 velocity = abs(raw_x - prev_x) if prev_x is not None else 0.0
                 prev_x = raw_x
                 if velocity < IVT_VELOCITY_THRESHOLD:
                     fixation_sum += raw_x
-                    fixation_count += 1
+                    fixation_count = min(fixation_count + 1, FIXATION_COUNT_CAP)
+                    # Running mean with capped count -> responds to drift in long fixations.
+                    if fixation_count >= FIXATION_COUNT_CAP:
+                        fixation_sum = fixation_sum * (FIXATION_COUNT_CAP - 1) / FIXATION_COUNT_CAP + raw_x
                     output_x = fixation_sum / fixation_count
                 else:
                     fixation_sum = raw_x
@@ -167,6 +196,15 @@ def main():
                         cv2.arrowedLine(frame, right_pt, end_R, (0, 0, 255), 2)
                         cv2.circle(frame, left_pt,  5, (0, 255, 0), -1)
                         cv2.circle(frame, right_pt, 5, (0, 255, 0), -1)
+
+        # Head pose overlay on the webcam view (small, bottom-left).
+        if yaw is not None and DEBUG:
+            cv2.putText(frame,
+                        f"Y {np.degrees(yaw):+5.1f}  "
+                        f"P {np.degrees(pitch):+5.1f}  "
+                        f"R {np.degrees(roll):+5.1f}",
+                        (10, frame.shape[0] - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 220, 255), 1)
 
         if CALIBRATION_TEST:
             if settle_frames_remaining > 0:
