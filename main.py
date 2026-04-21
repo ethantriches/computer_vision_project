@@ -1,4 +1,4 @@
-"""Gaze tracking main loop.
+"""Gaze tracking main loop (2D prediction).
 
 Run from the project root:  python main.py
 
@@ -7,7 +7,7 @@ Keys:
     d - toggle debug overlays on webcam preview
     s - toggle GATHERING_DATA (saves gaze trace to file)
     r - reset gathered log
-    c - toggle CALIBRATION_TEST (cycles stimuli and measures error)
+    c - toggle CALIBRATION_TEST (cycles stimuli, measures 2D error)
     n - next stimulus in CALIBRATION_TEST mode
     f - toggle FIXATION_TEST (single centre fixation point)
 """
@@ -16,13 +16,15 @@ import os
 import time
 import cv2
 import numpy as np
-from collections import deque
-from scipy.signal import savgol_filter
 
 from src import utility, plots, statistics
-from src.landmarks import make_landmarker, get_iris_positions
-from src.gaze import extract_gaze_features, normalise_iris, calculate_pitch, calculate_yaw
+from src.landmarks import make_landmarker, get_face_data
+from src.gaze import (
+    extract_gaze_features_from_dict, normalise_iris,
+    calculate_pitch, calculate_yaw, FEATURE_DIM,
+)
 from src.regression import load_coefficients, apply_polynomial
+from src.filters import MultiOneEuroFilter
 
 
 DEBUG = False
@@ -36,24 +38,29 @@ SCREEN_WIDTH, SCREEN_HEIGHT = utility.get_screen_resolution()
 
 STIMULUS_SIZE = 30
 FIXATION_POINT = (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2)
+
+# 2D stimulus grid now that both axes are predicted
 STIMULUS_POSITIONS = [
-    (int(SCREEN_WIDTH * 0.10), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.30), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.50), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.70), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.90), SCREEN_HEIGHT // 2),
+    (int(SCREEN_WIDTH * 0.10), int(SCREEN_HEIGHT * 0.10)),
+    (int(SCREEN_WIDTH * 0.50), int(SCREEN_HEIGHT * 0.10)),
+    (int(SCREEN_WIDTH * 0.90), int(SCREEN_HEIGHT * 0.10)),
+    (int(SCREEN_WIDTH * 0.10), int(SCREEN_HEIGHT * 0.50)),
+    (int(SCREEN_WIDTH * 0.50), int(SCREEN_HEIGHT * 0.50)),
+    (int(SCREEN_WIDTH * 0.90), int(SCREEN_HEIGHT * 0.50)),
+    (int(SCREEN_WIDTH * 0.10), int(SCREEN_HEIGHT * 0.90)),
+    (int(SCREEN_WIDTH * 0.50), int(SCREEN_HEIGHT * 0.90)),
+    (int(SCREEN_WIDTH * 0.90), int(SCREEN_HEIGHT * 0.90)),
 ]
 
 ERROR_THRESHOLD_PX = 200
 SETTLE_FRAMES = 60
-SMOOTH_WINDOW = 5 #for Savitzky-Golay filter (must be odd and <= number of samples)
 
 
 def main():
     cap = cv2.VideoCapture(0)
     landmarker = make_landmarker()
 
-    coeffs_x = load_coefficients("data/calibration/poly_coeffs.npz")
+    coeffs_x, coeffs_y = load_coefficients("data/calibration/poly_coeffs.npz")
 
     global DEBUG, GATHERING_DATA, CALIBRATION_TEST, FIXATION_TEST
 
@@ -66,7 +73,19 @@ def main():
     gathering_frame_count = 0
     current_stimulus = 0
     settle_frames_remaining = 0
-    x_buffer = deque(maxlen=SMOOTH_WINDOW)
+
+    # Input-side filter: smooths the 7D raw feature vector.
+    # Slightly tighter cutoffs than calibration — during use the signal is
+    # more dynamic and we want a bit more responsiveness.
+    feature_filter = MultiOneEuroFilter(
+        n=FEATURE_DIM, freq=30.0, mincutoff=1.0, beta=0.01,
+    )
+    # Output-side filter: smooths the mapped (x, y) pixel location.
+    # Higher beta here lets saccades come through quickly; mincutoff keeps
+    # fixations still.
+    output_filter = MultiOneEuroFilter(
+        n=2, freq=30.0, mincutoff=1.5, beta=0.02,
+    )
 
     cv2.namedWindow('Webcam', cv2.WINDOW_NORMAL)
 
@@ -77,71 +96,82 @@ def main():
 
         # MUST match the flip used during calibration
         frame = cv2.flip(frame, 1)
-
         canvas = np.zeros((SCREEN_HEIGHT, SCREEN_WIDTH, 3), dtype=np.uint8)
 
-        (left, right,
-         lcL, rcL, lcR, rcR,
-         topL, botL, topR, botR) = get_iris_positions(frame, landmarker)
+        face = get_face_data(frame, landmarker)
+        raw_features = extract_gaze_features_from_dict(face)
 
         px, py = None, None
+        now = time.perf_counter()
 
-        if left is not None and right is not None:
-            features = extract_gaze_features(
-                left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR
+        if raw_features is not None:
+            # Step 1: filter raw features (pre-regression)
+            filtered_features = feature_filter(raw_features, timestamp=now)
+            # Step 2: map to screen
+            mapped_x, mapped_y = apply_polynomial(
+                filtered_features, coeffs_x, coeffs_y,
             )
-            if features is not None:
-                raw_x = apply_polynomial(features, coeffs_x)
-                x_buffer.append(raw_x)
-                if len(x_buffer) == SMOOTH_WINDOW:
-                    smoothed = savgol_filter(list(x_buffer), SMOOTH_WINDOW, 2)
-                    mapped_x = smoothed[-1]
-                else:
-                    mapped_x = raw_x
-                px, py = int(mapped_x), SCREEN_HEIGHT // 2
+            # Step 3: filter mapped output (post-regression)
+            smoothed = output_filter([mapped_x, mapped_y], timestamp=now)
+            px, py = int(smoothed[0]), int(smoothed[1])
 
-                if CALIBRATION_TEST and settle_frames_remaining == 0:
-                    target = STIMULUS_POSITIONS[current_stimulus]
-                    d = abs(px - target[0])
-                    log_distance.append(d)
-                    log_calibration.append((px, py, target[0], target[1]))
-                    print(f"px={px}, py={py}, target={target}, distance={d:.1f}px")
+            if CALIBRATION_TEST and settle_frames_remaining == 0:
+                target = STIMULUS_POSITIONS[current_stimulus]
+                d = utility.gaze_distance(px, py, target[0], target[1])
+                log_distance.append(d)
+                log_calibration.append((px, py, target[0], target[1]))
+                print(f"px={px}, py={py}, target={target}, dist={d:.1f}px")
 
-                if FIXATION_TEST:
-                    d = abs(px - FIXATION_POINT[0])
-                    log_fixation_distance.append(d)
-                    log_fixation.append((px, py, FIXATION_POINT[0], FIXATION_POINT[1]))
+            if FIXATION_TEST:
+                d = utility.gaze_distance(px, py, FIXATION_POINT[0], FIXATION_POINT[1])
+                log_fixation_distance.append(d)
+                log_fixation.append((px, py, FIXATION_POINT[0], FIXATION_POINT[1]))
 
-                if GATHERING_DATA:
-                    if SKIP_FRAMES <= gathering_frame_count < SKIP_FRAMES + FRAME_GATHERING:
-                        log_position.append((px, py))
-                    elif gathering_frame_count == SKIP_FRAMES + FRAME_GATHERING:
-                        os.makedirs("data/logs", exist_ok=True)
-                        fname = f"data/logs/gaze_trace_{int(time.time())}.npy"
-                        np.save(fname, np.array(log_position))
-                        print(f"Saved {len(log_position)} samples to {fname}")
-                        GATHERING_DATA = False
-                        log_position = []
-                        gathering_frame_count = 0
-                    gathering_frame_count += 1
+            if GATHERING_DATA:
+                if SKIP_FRAMES <= gathering_frame_count < SKIP_FRAMES + FRAME_GATHERING:
+                    log_position.append((px, py))
+                elif gathering_frame_count == SKIP_FRAMES + FRAME_GATHERING:
+                    os.makedirs("data/logs", exist_ok=True)
+                    fname = f"data/logs/gaze_trace_{int(time.time())}.npy"
+                    np.save(fname, np.array(log_position))
+                    print(f"Saved {len(log_position)} samples to {fname}")
+                    GATHERING_DATA = False
+                    log_position = []
+                    gathering_frame_count = 0
+                gathering_frame_count += 1
 
-                if DEBUG:
-                    norm_L = normalise_iris(left, lcL, rcL, topL, botL)
-                    norm_R = normalise_iris(right, lcR, rcR, topR, botR)
-                    if norm_L is not None and norm_R is not None:
-                        length = 50
-                        yaw_L = calculate_yaw(norm_L[0])
-                        pitch_L = calculate_pitch(norm_L[1])
-                        yaw_R = calculate_yaw(norm_R[0])
-                        pitch_R = calculate_pitch(norm_R[1])
-                        end_L = (int(left[0] + length * np.sin(yaw_L)),
-                                 int(left[1] - length * np.sin(pitch_L)))
-                        end_R = (int(right[0] + length * np.sin(yaw_R)),
-                                 int(right[1] - length * np.sin(pitch_R)))
-                        cv2.arrowedLine(frame, left, end_L, (0, 0, 255), 2)
-                        cv2.arrowedLine(frame, right, end_R, (0, 0, 255), 2)
-                        cv2.circle(frame, left, 5, (0, 255, 0), -1)
-                        cv2.circle(frame, right, 5, (0, 255, 0), -1)
+            if DEBUG and face is not None:
+                norm_L = normalise_iris(
+                    face["left_iris"], face["lcL"], face["rcL"],
+                    face["topL"], face["botL"],
+                )
+                norm_R = normalise_iris(
+                    face["right_iris"], face["lcR"], face["rcR"],
+                    face["topR"], face["botR"],
+                )
+                if norm_L is not None and norm_R is not None:
+                    length = 50
+                    yaw_L = calculate_yaw(norm_L[0])
+                    pitch_L = calculate_pitch(norm_L[1])
+                    yaw_R = calculate_yaw(norm_R[0])
+                    pitch_R = calculate_pitch(norm_R[1])
+                    end_L = (int(face["left_iris"][0] + length * np.sin(yaw_L)),
+                             int(face["left_iris"][1] - length * np.sin(pitch_L)))
+                    end_R = (int(face["right_iris"][0] + length * np.sin(yaw_R)),
+                             int(face["right_iris"][1] - length * np.sin(pitch_R)))
+                    cv2.arrowedLine(frame, face["left_iris"], end_L, (0, 0, 255), 2)
+                    cv2.arrowedLine(frame, face["right_iris"], end_R, (0, 0, 255), 2)
+                    cv2.circle(frame, face["left_iris"], 5, (0, 255, 0), -1)
+                    cv2.circle(frame, face["right_iris"], 5, (0, 255, 0), -1)
+                    # Print head pose for sanity-checking
+                    cv2.putText(
+                        frame,
+                        f"yaw={np.degrees(face['yaw']):+.1f} "
+                        f"pitch={np.degrees(face['pitch']):+.1f} "
+                        f"roll={np.degrees(face['roll']):+.1f}",
+                        (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1,
+                    )
 
         if CALIBRATION_TEST:
             if settle_frames_remaining > 0:
@@ -168,9 +198,7 @@ def main():
 
             cv2.namedWindow('Calibration Test', cv2.WND_PROP_FULLSCREEN)
             cv2.setWindowProperty(
-                'Calibration Test',
-                cv2.WND_PROP_FULLSCREEN,
-                cv2.WINDOW_FULLSCREEN,
+                'Calibration Test', cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN,
             )
             cv2.imshow('Calibration Test', canvas)
         else:
@@ -194,9 +222,7 @@ def main():
 
             cv2.namedWindow('Fixation Test', cv2.WND_PROP_FULLSCREEN)
             cv2.setWindowProperty(
-                'Fixation Test',
-                cv2.WND_PROP_FULLSCREEN,
-                cv2.WINDOW_FULLSCREEN,
+                'Fixation Test', cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN,
             )
             cv2.imshow('Fixation Test', canvas)
         else:
@@ -223,10 +249,16 @@ def main():
         if key == ord('r'):
             log_position = []
             log_distance = []
-            print("Logs reset.")
+            log_calibration = []
+            log_fixation_distance = []
+            log_fixation = []
+            feature_filter.reset()
+            output_filter.reset()
+            print("Logs and filters reset.")
         if key == ord('n') and CALIBRATION_TEST:
             current_stimulus = (current_stimulus + 1) % len(STIMULUS_POSITIONS)
             settle_frames_remaining = SETTLE_FRAMES
+            output_filter.reset()  # avoid dragging the last stimulus's value
             print(f"Advanced to stimulus {current_stimulus + 1}")
         if key == ord('c'):
             CALIBRATION_TEST = not CALIBRATION_TEST
@@ -237,19 +269,22 @@ def main():
                 mean_err = statistics.compute_mean_error(log_distance)
                 median_err = float(np.median(log_distance))
                 print(f"Samples: {len(log_distance)}")
-                print(f"Mean error: {mean_err:.1f} px")
-                print(f"Median error: {median_err:.1f} px")
+                print(f"Mean 2D error: {mean_err:.1f} px")
+                print(f"Median 2D error: {median_err:.1f} px")
                 print(f"Error rate (> {ERROR_THRESHOLD_PX}px): {err_rate:.1f}%")
+
                 arr = np.array(log_calibration, dtype=np.float64)
-                pred_x = arr[:, 0]
-                targ_x = arr[:, 2]
-                slope, intercept = np.polyfit(targ_x, pred_x, 1)
-                ss_res = np.sum((pred_x - (slope * targ_x + intercept)) ** 2)
-                ss_tot = np.sum((pred_x - pred_x.mean()) ** 2)
-                r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-                print(f"Predicted-vs-target slope: {slope:.3f}  (ideal = 1.0)")
-                print(f"Predicted-vs-target intercept: {intercept:.1f} px")
-                print(f"R^2: {r_squared:.3f}")
+                pred_x, pred_y = arr[:, 0], arr[:, 1]
+                targ_x, targ_y = arr[:, 2], arr[:, 3]
+                for name, pred, targ in (("X", pred_x, targ_x),
+                                          ("Y", pred_y, targ_y)):
+                    slope, intercept = np.polyfit(targ, pred, 1)
+                    ss_res = np.sum((pred - (slope * targ + intercept)) ** 2)
+                    ss_tot = np.sum((pred - pred.mean()) ** 2)
+                    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+                    print(f"{name}: slope={slope:.3f} (ideal 1.0)  "
+                          f"intercept={intercept:.1f}  R^2={r2:.3f}")
+
                 plots.plot_calibration_error_data(
                     log_distance, threshold=ERROR_THRESHOLD_PX,
                 )
@@ -267,8 +302,8 @@ def main():
                 mean_err = statistics.compute_mean_error(log_fixation_distance)
                 median_err = float(np.median(log_fixation_distance))
                 print(f"Fixation samples: {len(log_fixation_distance)}")
-                print(f"Mean error: {mean_err:.1f} px")
-                print(f"Median error: {median_err:.1f} px")
+                print(f"Mean 2D error: {mean_err:.1f} px")
+                print(f"Median 2D error: {median_err:.1f} px")
                 print(f"Error rate (> {ERROR_THRESHOLD_PX}px): {err_rate:.1f}%")
                 plots.plot_calibration_error_data(
                     log_fixation_distance, threshold=ERROR_THRESHOLD_PX,

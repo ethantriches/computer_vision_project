@@ -1,23 +1,27 @@
 """Gaze feature extraction.
 
-Key design: iris offset is normalized against the INTER-OCULAR distance
-(distance between the two eye centers), not the individual eye's width. The
-inter-ocular distance is:
+Produces a 7-dimensional feature vector:
 
-    - much larger than a single eye's width, so landmark jitter is a smaller
-      fraction of the reference -> more stable features;
-    - a natural scale invariant to how close the user is to the camera.
+    (lx, ly, rx, ry, yaw, pitch, roll)
 
-We also return a 4-dimensional feature (left_x, left_y, right_x, right_y)
-rather than averaging the two eyes, so the regression has more information
-about small asymmetries between the eyes.
+where (lx, ly) and (rx, ry) are the per-eye iris offsets normalised by the
+inter-ocular distance, and (yaw, pitch, roll) are the head pose angles in
+radians from MediaPipe's facial transformation matrix.
+
+Using inter-ocular distance (between eye centres) as the normaliser is more
+stable than per-eye width because landmark jitter becomes a smaller fraction
+of the reference, and it is naturally invariant to how close the user sits
+from the camera.
 """
 
 import numpy as np
 
 
+FEATURE_DIM = 7  # lx, ly, rx, ry, yaw, pitch, roll
+
+
 def _iris_offset(iris_center, eye_left_corner, eye_right_corner, eye_top, eye_bottom):
-    """Offset of iris from eye center, in raw pixels. Returns None if eye closed."""
+    """Raw-pixel iris offset from eye centre. None if eye is closed."""
     eye_width = abs(eye_right_corner[0] - eye_left_corner[0])
     eye_height = abs(eye_bottom[1] - eye_top[1])
 
@@ -33,18 +37,18 @@ def extract_gaze_features(
     left_iris, right_iris,
     left_corner_L, right_corner_L, left_corner_R, right_corner_R,
     top_L, bot_L, top_R, bot_R,
+    yaw=0.0, pitch=0.0, roll=0.0,
 ):
-    """Return a 4-vector (lx, ly, rx, ry) of normalized iris offsets, or None.
+    """Return a 7-vector (lx, ly, rx, ry, yaw, pitch, roll) or None.
 
-    Each component is iris offset from its eye center, divided by the
-    inter-ocular distance. Values typically fall in ~[-0.05, +0.05].
+    Iris components are normalised by inter-ocular distance and typically
+    fall in ~[-0.05, +0.05]. Head pose angles are in radians.
     """
     off_L = _iris_offset(left_iris, left_corner_L, right_corner_L, top_L, bot_L)
     off_R = _iris_offset(right_iris, left_corner_R, right_corner_R, top_R, bot_R)
     if off_L is None or off_R is None:
         return None
 
-    # Inter-ocular distance: between the centers of the two eyes.
     left_eye_center_x = (left_corner_L[0] + right_corner_L[0]) / 2
     left_eye_center_y = (left_corner_L[1] + right_corner_L[1]) / 2
     right_eye_center_x = (left_corner_R[0] + right_corner_R[0]) / 2
@@ -61,12 +65,24 @@ def extract_gaze_features(
     ly = off_L[1] / inter_ocular
     rx = off_R[0] / inter_ocular
     ry = off_R[1] / inter_ocular
-    return np.array([lx, ly, rx, ry], dtype=np.float64)
+    return np.array([lx, ly, rx, ry, yaw, pitch, roll], dtype=np.float64)
 
 
-# --- Kept for backward compatibility with debug arrows ---
+def extract_gaze_features_from_dict(face_data):
+    """Convenience: build a 7D feature vector straight from `get_face_data`'s dict."""
+    if face_data is None:
+        return None
+    return extract_gaze_features(
+        face_data["left_iris"], face_data["right_iris"],
+        face_data["lcL"], face_data["rcL"], face_data["lcR"], face_data["rcR"],
+        face_data["topL"], face_data["botL"], face_data["topR"], face_data["botR"],
+        face_data["yaw"], face_data["pitch"], face_data["roll"],
+    )
+
+
+# --- Kept for backward compatibility with debug arrow drawing ---
 def normalise_iris(iris_center, eye_left_corner, eye_right_corner, eye_top, eye_bottom):
-    """Legacy per-eye normalization, kept for debug visualization only."""
+    """Legacy per-eye normalisation, kept for debug visualisation only."""
     off = _iris_offset(iris_center, eye_left_corner, eye_right_corner, eye_top, eye_bottom)
     if off is None:
         return None
