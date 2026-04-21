@@ -25,6 +25,7 @@ from src.gaze import (
 )
 from src.regression import load_coefficients, apply_polynomial
 from src.filters import MultiOneEuroFilter
+from src.OneEuroFilter import OneEuroFilter
 
 
 DEBUG = False
@@ -60,7 +61,7 @@ def main():
     cap = cv2.VideoCapture(0)
     landmarker = make_landmarker()
 
-    coeffs_x, coeffs_y = load_coefficients("data/calibration/poly_coeffs.npz")
+    model = load_coefficients("data/calibration/poly_coeffs.npz")
 
     global DEBUG, GATHERING_DATA, CALIBRATION_TEST, FIXATION_TEST
 
@@ -74,18 +75,28 @@ def main():
     current_stimulus = 0
     settle_frames_remaining = 0
 
-    # Input-side filter: smooths the 7D raw feature vector.
-    # Slightly tighter cutoffs than calibration — during use the signal is
-    # more dynamic and we want a bit more responsiveness.
+    # Input-side filter: smooths the 7D raw feature vector before regression.
     feature_filter = MultiOneEuroFilter(
         n=FEATURE_DIM, freq=30.0, mincutoff=1.0, beta=0.01,
     )
-    # Output-side filter: smooths the mapped (x, y) pixel location.
-    # Higher beta here lets saccades come through quickly; mincutoff keeps
-    # fixations still.
-    output_filter = MultiOneEuroFilter(
-        n=2, freq=30.0, mincutoff=1.5, beta=0.02,
-    )
+
+    # Output-side filters: X and Y are separate because Y is noisier and
+    # benefits from more aggressive smoothing (lower mincutoff).
+    # At ~60 cm from a 30 cm tall monitor the Y iris signal amplitude is
+    # ~±0.025 normalised units — right at the MediaPipe noise floor — so
+    # we smooth harder to keep fixations still without sacrificing saccade
+    # responsiveness (beta still lets cutoff rise when gaze moves fast).
+    #
+    #   mincutoff:  lower = smoother during slow movement / fixation
+    #   beta:       higher = faster to track rapid movement (saccades)
+    #
+    # Tune X_BETA up if horizontal saccades feel sluggish.
+    # Tune Y_MINCUTOFF down if the vertical dot bounces during fixation.
+    X_MINCUTOFF, X_BETA = 1.5, 0.02
+    Y_MINCUTOFF, Y_BETA = 0.8, 0.015
+
+    oef_x = OneEuroFilter(freq=30.0, mincutoff=X_MINCUTOFF, beta=X_BETA)
+    oef_y = OneEuroFilter(freq=30.0, mincutoff=Y_MINCUTOFF, beta=Y_BETA)
 
     cv2.namedWindow('Webcam', cv2.WINDOW_NORMAL)
 
@@ -108,12 +119,11 @@ def main():
             # Step 1: filter raw features (pre-regression)
             filtered_features = feature_filter(raw_features, timestamp=now)
             # Step 2: map to screen
-            mapped_x, mapped_y = apply_polynomial(
-                filtered_features, coeffs_x, coeffs_y,
-            )
-            # Step 3: filter mapped output (post-regression)
-            smoothed = output_filter([mapped_x, mapped_y], timestamp=now)
-            px, py = int(smoothed[0]), int(smoothed[1])
+            mapped_x, mapped_y = apply_polynomial(filtered_features, model)
+            # Step 3: filter output — X and Y smoothed independently
+            smooth_x = oef_x(mapped_x, timestamp=now)
+            smooth_y = oef_y(mapped_y, timestamp=now)
+            px, py = int(smooth_x), int(smooth_y)
 
             if CALIBRATION_TEST and settle_frames_remaining == 0:
                 target = STIMULUS_POSITIONS[current_stimulus]
@@ -253,12 +263,14 @@ def main():
             log_fixation_distance = []
             log_fixation = []
             feature_filter.reset()
-            output_filter.reset()
+            oef_x.reset()
+            oef_y.reset()
             print("Logs and filters reset.")
         if key == ord('n') and CALIBRATION_TEST:
             current_stimulus = (current_stimulus + 1) % len(STIMULUS_POSITIONS)
             settle_frames_remaining = SETTLE_FRAMES
-            output_filter.reset()  # avoid dragging the last stimulus's value
+            oef_x.reset()  # avoid dragging the last stimulus's value
+            oef_y.reset()
             print(f"Advanced to stimulus {current_stimulus + 1}")
         if key == ord('c'):
             CALIBRATION_TEST = not CALIBRATION_TEST
@@ -285,10 +297,15 @@ def main():
                     print(f"{name}: slope={slope:.3f} (ideal 1.0)  "
                           f"intercept={intercept:.1f}  R^2={r2:.3f}")
 
+                ts = int(time.time())
                 plots.plot_calibration_error_data(
                     log_distance, threshold=ERROR_THRESHOLD_PX,
+                    save_path=f"calibration_error_{ts}.png",
                 )
-                plots.plot_gaze_scatter(log_calibration, STIMULUS_POSITIONS)
+                plots.plot_gaze_scatter(
+                    log_calibration, STIMULUS_POSITIONS,
+                    save_path=f"calibration_scatter_{ts}.png",
+                )
                 log_distance = []
                 log_calibration = []
                 current_stimulus = 0
@@ -305,11 +322,19 @@ def main():
                 print(f"Mean 2D error: {mean_err:.1f} px")
                 print(f"Median 2D error: {median_err:.1f} px")
                 print(f"Error rate (> {ERROR_THRESHOLD_PX}px): {err_rate:.1f}%")
+                ts = int(time.time())
                 plots.plot_calibration_error_data(
                     log_fixation_distance, threshold=ERROR_THRESHOLD_PX,
+                    save_path=f"fixation_error_{ts}.png",
                 )
-                plots.plot_KDE(log_fixation_distance)
-                plots.plot_gaze_scatter(log_fixation, [FIXATION_POINT])
+                plots.plot_KDE(
+                    log_fixation_distance,
+                    save_path=f"fixation_kde_{ts}.png",
+                )
+                plots.plot_gaze_scatter(
+                    log_fixation, [FIXATION_POINT],
+                    save_path=f"fixation_scatter_{ts}.png",
+                )
                 log_fixation_distance = []
                 log_fixation = []
             print(f"FIXATION_TEST mode: {FIXATION_TEST}")

@@ -1,5 +1,17 @@
+import os
 import tkinter as tk
 import numpy as np
+
+
+IMAGES_DIR = "data/images"
+
+
+def save_figure(fig, filename: str) -> str:
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    path = os.path.join(IMAGES_DIR, filename)
+    fig.savefig(path, bbox_inches="tight")
+    print(f"Saved figure: {path}")
+    return path
 
 
 def get_screen_resolution():
