@@ -335,6 +335,15 @@ def main():
                     log_fixation, [FIXATION_POINT],
                     save_path=f"fixation_scatter_{ts}.png",
                 )
+                fix_arr = np.array(log_fixation, dtype=np.float64)
+                plots.plot_residual_error_x(
+                    fix_arr[:, 2], fix_arr[:, 0],
+                    save_path=f"fixation_residual_x_{ts}.png",
+                )
+                plots.plot_residual_error_y(
+                    fix_arr[:, 3], fix_arr[:, 1],
+                    save_path=f"fixation_residual_y_{ts}.png",
+                )
                 log_fixation_distance = []
                 log_fixation = []
             print(f"FIXATION_TEST mode: {FIXATION_TEST}")

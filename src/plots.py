@@ -4,6 +4,47 @@ import seaborn as sns
 
 from src import utility
 
+def plot_residual_error_x(point_x: list, x_hat: list, save_path: str = None) -> None:
+    """Scatter of true X vs residual (true_x - pred_x)."""
+    point_x = np.asarray(point_x, dtype=np.float64)
+    x_hat = np.asarray(x_hat, dtype=np.float64)
+    if point_x.size == 0:
+        print("No data to plot.")
+        return
+
+    residual = point_x - x_hat
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.scatter(point_x, residual, s=10, alpha=0.5, color='steelblue')
+    ax.axhline(0, color='r', linestyle='--')
+    ax.set_xlabel('True X (px)')
+    ax.set_ylabel('Residual X  (true − pred, px)')
+    ax.set_title('Residual error — X axis')
+    fig.tight_layout()
+    if save_path:
+        utility.save_figure(fig, save_path)
+    plt.show()
+
+
+def plot_residual_error_y(point_y: list, y_hat: list, save_path: str = None) -> None:
+    """Scatter of true Y vs residual (true_y - pred_y)."""
+    point_y = np.asarray(point_y, dtype=np.float64)
+    y_hat = np.asarray(y_hat, dtype=np.float64)
+    if point_y.size == 0:
+        print("No data to plot.")
+        return
+
+    residual = point_y - y_hat
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.scatter(point_y, residual, s=10, alpha=0.5, color='darkorange')
+    ax.axhline(0, color='r', linestyle='--')
+    ax.set_xlabel('True Y (px)')
+    ax.set_ylabel('Residual Y  (true − pred, px)')
+    ax.set_title('Residual error — Y axis')
+    fig.tight_layout()
+    if save_path:
+        utility.save_figure(fig, save_path)
+    plt.show()
+
 
 def plot_calibration_error_data(distances, threshold: float, save_path: str = None):
     """Plot per-sample calibration distance against a threshold line."""
