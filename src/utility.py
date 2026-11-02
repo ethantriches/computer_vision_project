@@ -44,3 +44,13 @@ def collision(center : tuple, radius : float, coord_gaze : tuple) -> bool:
     if np.sqrt((center[0] - coord_gaze[0])**2 + (center[1] - coord_gaze[1])**2) <= radius:
         return True
     return False
+
+def standard_scaler(data: np.ndarray) -> np.ndarray:
+    """Standardize the data to have mean 0 and std 1."""
+    if data.size == 0:
+        return data
+    mean = np.mean(data)
+    std = np.std(data)
+    if data.ndim > 1:
+        std[std == 0] = 1.0
+    return (data - mean) / std

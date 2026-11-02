@@ -14,6 +14,7 @@ of the reference, and it is naturally invariant to how close the user sits
 from the camera.
 """
 
+import cv2
 import numpy as np
 
 
@@ -97,3 +98,29 @@ def calculate_pitch(norm_y: float) -> float:
 
 def calculate_yaw(norm_x: float) -> float:
     return float(np.arcsin(np.clip(norm_x, -1.0, 1.0)))
+
+def draw_debug_overlay(frame, face, length=50):
+    """Draw iris direction arrows and head pose text on the webcam frame."""
+    if face is None:
+        return
+    norm_L = normalise_iris(face["left_iris"], face["lcL"], face["rcL"],
+                            face["topL"], face["botL"])
+    norm_R = normalise_iris(face["right_iris"], face["lcR"], face["rcR"],
+                            face["topR"], face["botR"])
+    if norm_L is None or norm_R is None:
+        return
+    for iris_pt, norm in ((face["left_iris"], norm_L),
+                          (face["right_iris"], norm_R)):
+        yaw_ang = calculate_yaw(norm[0])
+        pitch_ang = calculate_pitch(norm[1])
+        end = (int(iris_pt[0] + length * np.sin(yaw_ang)),
+               int(iris_pt[1] - length * np.sin(pitch_ang)))
+        cv2.arrowedLine(frame, iris_pt, end, (0, 0, 255), 2)
+        cv2.circle(frame, iris_pt, 5, (0, 255, 0), -1)
+    cv2.putText(
+        frame,
+        f"yaw={np.degrees(face['yaw']):+.1f} "
+        f"pitch={np.degrees(face['pitch']):+.1f} "
+        f"roll={np.degrees(face['roll']):+.1f}",
+        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1,
+    )

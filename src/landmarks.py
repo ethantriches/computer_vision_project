@@ -5,38 +5,28 @@ so we can recover the 4x4 canonical-face -> camera transform. From the 3x3
 rotation block we extract yaw, pitch, roll in radians using the XYZ intrinsic
 (Tait-Bryan) convention:
 
-    pitch  = rotation around X (nod: looking up is negative if using standard
-             image-coordinate Y-down, positive if Y-up — see below)
+    pitch  = rotation around X (nod)
     yaw    = rotation around Y (shake: looking right is positive)
     roll   = rotation around Z (tilt: clockwise from viewer)
 
-MediaPipe's canonical face coordinate frame is Y-up, so a user looking up
-produces a positive pitch. Because we flip the frame horizontally in the
-main loop (cv2.flip(frame, 1)) to match screen coordinates, the sign of yaw
-is inverted relative to the unflipped case; we DO NOT flip the transformation
-matrix here — the flip changes pixel positions but MediaPipe still sees the
-flipped image and produces a pose relative to that flipped view, so downstream
+Callers flip the frame horizontally (cv2.flip(frame, 1)) before detection to
+match screen coordinates. The transformation matrix is NOT flipped: MediaPipe
+sees the flipped image and reports pose relative to that view, so downstream
 it is self-consistent as long as calibration and inference use the same flip.
 """
+
+import os
+import urllib.request
 
 import cv2
 import numpy as np
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
-import urllib.request
-import os
 
 MODEL_PATH = "face_landmarker.task"
-
-# Download model if not present
-if not os.path.exists(MODEL_PATH):
-    print("Downloading face landmarker model...")
-    urllib.request.urlretrieve(
-        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-        MODEL_PATH,
-    )
-    print("Done.")
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+             "face_landmarker/float16/1/face_landmarker.task")
 
 # Iris indices
 # Person's LEFT eye (appears on RIGHT side of image after flip)
@@ -52,107 +42,86 @@ RIGHT_TOP = 159
 RIGHT_BOTTOM = 145
 
 
-def make_landmarker():
-    """Create a FaceLandmarker that also outputs facial transformation matrices."""
-    base_opts = python.BaseOptions(model_asset_path=MODEL_PATH)
-    opts = vision.FaceLandmarkerOptions(
-        base_options=base_opts,
-        output_face_blendshapes=False,
-        output_facial_transformation_matrixes=True,  # enable pose matrix
-        num_faces=1,
-    )
-    return vision.FaceLandmarker.create_from_options(opts)
+class Landmarks:
+    """MediaPipe FaceLandmarker wrapper returning iris, eye refs and head pose."""
 
+    def __init__(self, model_path: str = MODEL_PATH):
+        if not os.path.exists(model_path):
+            print("Downloading face landmarker model...")
+            urllib.request.urlretrieve(MODEL_URL, model_path)
+            print("Done.")
+        opts = vision.FaceLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=model_path),
+            output_face_blendshapes=False,
+            output_facial_transformation_matrixes=True,
+            num_faces=1,
+        )
+        self.landmarker = vision.FaceLandmarker.create_from_options(opts)
 
-def extract_head_pose(transformation_matrix):
-    """Return (yaw, pitch, roll) in radians from a 4x4 face transform matrix.
+    @staticmethod
+    def extract_head_pose(transformation_matrix):
+        """Return (yaw, pitch, roll) in radians from a 4x4 face transform matrix.
 
-    Uses the XYZ intrinsic (Tait-Bryan) decomposition with gimbal-lock guard.
-    Returns (0.0, 0.0, 0.0) if the matrix is None or degenerate.
-    """
-    if transformation_matrix is None:
-        return 0.0, 0.0, 0.0
+        Uses the XYZ intrinsic (Tait-Bryan) decomposition with gimbal-lock guard.
+        Returns (0.0, 0.0, 0.0) if the matrix is None or degenerate.
+        """
+        if transformation_matrix is None:
+            return 0.0, 0.0, 0.0
 
-    R = np.asarray(transformation_matrix, dtype=np.float64)[:3, :3]
+        rot = np.asarray(transformation_matrix, dtype=np.float64)[:3, :3]
 
-    # Guard against gimbal lock near +/- 90 deg pitch
-    sy = np.sqrt(R[0, 0] ** 2 + R[1, 0] ** 2)
-    singular = sy < 1e-6
+        # Guard against gimbal lock near +/- 90 deg pitch
+        sy = np.sqrt(rot[0, 0] ** 2 + rot[1, 0] ** 2)
+        if sy >= 1e-6:
+            pitch = np.arctan2(rot[2, 1], rot[2, 2])
+            yaw = np.arctan2(-rot[2, 0], sy)
+            roll = np.arctan2(rot[1, 0], rot[0, 0])
+        else:
+            pitch = np.arctan2(-rot[1, 2], rot[1, 1])
+            yaw = np.arctan2(-rot[2, 0], sy)
+            roll = 0.0
 
-    if not singular:
-        pitch = np.arctan2(R[2, 1], R[2, 2])
-        yaw   = np.arctan2(-R[2, 0], sy)
-        roll  = np.arctan2(R[1, 0], R[0, 0])
-    else:
-        pitch = np.arctan2(-R[1, 2], R[1, 1])
-        yaw   = np.arctan2(-R[2, 0], sy)
-        roll  = 0.0
+        return float(yaw), float(pitch), float(roll)
 
-    return float(yaw), float(pitch), float(roll)
+    def detect(self, frame):
+        """Extract iris, eye refs and head pose from one BGR frame.
 
+        Returns a dict with keys:
+            left_iris, right_iris     : (x, y) pixel tuples (iris centres)
+            lcL, rcL, lcR, rcR        : eye corner pixel tuples
+            topL, botL, topR, botR    : upper/lower lid pixel tuples
+            yaw, pitch, roll          : head pose in radians (floats)
 
-def get_face_data(frame, landmarker):
-    """Extract everything we need from one frame: iris, eye refs, head pose.
+        Returns None if no face was detected.
+        """
+        h, w = frame.shape[:2]
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = self.landmarker.detect(mp_image)
 
-    Returns a dict with keys:
-        left_iris, right_iris     : (x, y) pixel tuples (iris centres)
-        lcL, rcL, lcR, rcR        : eye corner pixel tuples
-        topL, botL, topR, botR    : upper/lower lid pixel tuples
-        yaw, pitch, roll          : head pose in radians (floats)
+        if not result.face_landmarks:
+            return None
 
-    Returns None if no face was detected.
-    """
-    h, w = frame.shape[:2]
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-    result = landmarker.detect(mp_image)
+        lm = result.face_landmarks[0]
 
-    if not result.face_landmarks:
-        return None
+        def pixel(idx):
+            return int(lm[idx].x * w), int(lm[idx].y * h)
 
-    lm = result.face_landmarks[0]
+        def iris_centre(idxs):
+            return (int(sum(lm[i].x for i in idxs) / len(idxs) * w),
+                    int(sum(lm[i].y for i in idxs) / len(idxs) * h))
 
-    left_iris_norm = [(lm[i].x, lm[i].y) for i in LEFT_IRIS]
-    right_iris_norm = [(lm[i].x, lm[i].y) for i in RIGHT_IRIS]
+        transform = None
+        if result.facial_transformation_matrixes:
+            transform = result.facial_transformation_matrixes[0]
+        yaw, pitch, roll = self.extract_head_pose(transform)
 
-    left_centre = (int(sum(p[0] for p in left_iris_norm) / 4 * w),
-                   int(sum(p[1] for p in left_iris_norm) / 4 * h))
-    right_centre = (int(sum(p[0] for p in right_iris_norm) / 4 * w),
-                    int(sum(p[1] for p in right_iris_norm) / 4 * h))
-
-    lcL = (int(lm[LEFT_CORNER[0]].x * w), int(lm[LEFT_CORNER[0]].y * h))
-    rcL = (int(lm[LEFT_CORNER[1]].x * w), int(lm[LEFT_CORNER[1]].y * h))
-    lcR = (int(lm[RIGHT_CORNER[0]].x * w), int(lm[RIGHT_CORNER[0]].y * h))
-    rcR = (int(lm[RIGHT_CORNER[1]].x * w), int(lm[RIGHT_CORNER[1]].y * h))
-
-    topL = (int(lm[LEFT_TOP].x * w), int(lm[LEFT_TOP].y * h))
-    botL = (int(lm[LEFT_BOTTOM].x * w), int(lm[LEFT_BOTTOM].y * h))
-    topR = (int(lm[RIGHT_TOP].x * w), int(lm[RIGHT_TOP].y * h))
-    botR = (int(lm[RIGHT_BOTTOM].x * w), int(lm[RIGHT_BOTTOM].y * h))
-
-    # Head pose from the 4x4 transformation matrix
-    transform = None
-    if result.facial_transformation_matrixes:
-        transform = result.facial_transformation_matrixes[0]
-    yaw, pitch, roll = extract_head_pose(transform)
-
-    return {
-        "left_iris":  left_centre,
-        "right_iris": right_centre,
-        "lcL": lcL, "rcL": rcL, "lcR": lcR, "rcR": rcR,
-        "topL": topL, "botL": botL, "topR": topR, "botR": botR,
-        "yaw": yaw, "pitch": pitch, "roll": roll,
-    }
-
-
-def get_iris_positions(frame, landmarker):
-    """Backward-compatible wrapper returning the 10-tuple the old API used.
-
-    Prefer `get_face_data` in new code — it also returns head pose.
-    """
-    data = get_face_data(frame, landmarker)
-    if data is None:
-        return (None,) * 10
-    return (data["left_iris"], data["right_iris"],
-            data["lcL"], data["rcL"], data["lcR"], data["rcR"],
-            data["topL"], data["botL"], data["topR"], data["botR"])
+        return {
+            "left_iris": iris_centre(LEFT_IRIS),
+            "right_iris": iris_centre(RIGHT_IRIS),
+            "lcL": pixel(LEFT_CORNER[0]), "rcL": pixel(LEFT_CORNER[1]),
+            "lcR": pixel(RIGHT_CORNER[0]), "rcR": pixel(RIGHT_CORNER[1]),
+            "topL": pixel(LEFT_TOP), "botL": pixel(LEFT_BOTTOM),
+            "topR": pixel(RIGHT_TOP), "botR": pixel(RIGHT_BOTTOM),
+            "yaw": yaw, "pitch": pitch, "roll": roll,
+        }
