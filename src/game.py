@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 from src import utility, plots
-from src.calibration import Calibration
+from src.gaze_pipeline import GazePipeline
 from src.gaze import draw_debug_overlay
 
 
@@ -41,10 +41,10 @@ class Game:
     COL_HUD = (220, 220, 220)
     COL_TIMER_WARN = (0, 120, 255)  # orange when < 10 s left
 
-    def __init__(self, calibration: Calibration):
-        self.calibration = calibration
-        self.screen_width = calibration.screen_width
-        self.screen_height = calibration.screen_height
+    def __init__(self, pipeline: GazePipeline):
+        self.pipeline = pipeline
+        self.screen_width = pipeline.screen_width
+        self.screen_height = pipeline.screen_height
         self.play_height = int(self.screen_height * self.PLAY_ZONE_FRAC)
 
         self.debug = False
@@ -113,7 +113,7 @@ class Game:
         self.dwell_count = 0
         self.distances_log = []
         self._spawn_ball()
-        self.calibration.reset_filters()
+        self.pipeline.reset_filters()
 
     def _update_and_draw(self, canvas):
         """Advance one frame of play and draw it."""
@@ -168,7 +168,7 @@ class Game:
             canvas = np.zeros((self.screen_height, self.screen_width, 3), dtype=np.uint8)
 
             # Clamp to the screen before filtering to avoid OEF windup
-            face, gaze_pos = self.calibration.track(frame, clip=True)
+            face, gaze_pos = self.pipeline.track(frame, clip=True)
             if gaze_pos is not None:
                 self.gaze_pos = gaze_pos
             if self.debug:
@@ -207,4 +207,4 @@ class Game:
 
 
 if __name__ == "__main__":
-    Game(Calibration.load()).run()
+    Game(GazePipeline.load()).run()

@@ -43,7 +43,7 @@ On first launch, `face_landmarker.task` (the MediaPipe model) is downloaded auto
 
 ```bash
 # 1. Calibrate — follow the blue dots with your eyes, keeping your head still
-python -m src.calibration
+python -m src.data_gathering   # record data, then: python -m src.training
 # Press 's' to start; the 9-point sequence runs automatically.
 
 # 2. Run the tracker
@@ -68,7 +68,9 @@ python main.py
 ```
 main.py                       # runtime loop + evaluation mode
 src/
-├── calibration.py            # 9-point calibration collection + fit
+├── data_gathering.py         # records raw gaze data (data/raw_data/NAME/)
+├── training.py               # CV, R2, loss-per-epoch graph, trains OLS + MLP
+├── gaze_pipeline.py          # inference pipeline (features -> model -> screen)
 ├── landmarks.py              # MediaPipe wrapper, iris/eye index constants
 ├── gaze.py                   # feature extraction (4D normalized iris offset)
 ├── regression.py             # linear least-squares fit / apply

@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from src import utility, plots, statistics
-from src.calibration import Calibration
+from src.gaze_pipeline import GazePipeline
 from src.gaze import draw_debug_overlay
 
 
@@ -30,10 +30,10 @@ class GazeTracker:
     ERROR_THRESHOLD_PX = 200
     SETTLE_FRAMES = 60
 
-    def __init__(self, calibration: Calibration):
-        self.calibration = calibration
-        self.screen_width = calibration.screen_width
-        self.screen_height = calibration.screen_height
+    def __init__(self, pipeline: GazePipeline):
+        self.pipeline = pipeline
+        self.screen_width = pipeline.screen_width
+        self.screen_height = pipeline.screen_height
 
         self.fixation_point = (self.screen_width // 2, self.screen_height // 2)
         # 3x3 stimulus grid
@@ -56,6 +56,17 @@ class GazeTracker:
         self.log_calibration = []
         self.log_fixation_distance = []
         self.log_fixation = []
+
+    # Shown on the idle webcam preview: (key, description, attribute holding its ON/OFF state).
+    KEY_HELP = [
+        ("d", "Debug overlay", "debug"),
+        ("s", "Save gaze trace to file", "gathering_data"),
+        ("r", "Reset logs and filters", None),
+        ("c", "Calibration test (3x3 stimuli)", "calibration_test"),
+        ("n", "Next stimulus (in calibration test)", None),
+        ("f", "Fixation test (centre point)", "fixation_test"),
+        ("q", "Quit", None),
+    ]
 
     # --- Per-frame logging -------------------------------------------------
 
@@ -99,6 +110,39 @@ class GazeTracker:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 200, 255), 2)
         elif gaze_pos is not None:
             cv2.circle(canvas, gaze_pos, 8, (0, 255, 0), -1)
+
+    def _draw_help(self, frame, gaze_pos):
+        """Controls panel over the webcam preview. Hidden while a test is running."""
+        height, width = frame.shape[:2]
+        line_height = 26
+        n_lines = len(self.KEY_HELP) + 4
+        panel_width = min(width, 470)
+        panel_height = min(height, 20 + n_lines * line_height)
+
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (panel_width, panel_height), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
+
+        y = 28
+
+        def put(text, colour, scale=0.55):
+            nonlocal y
+            cv2.putText(frame, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, scale, colour, 1, cv2.LINE_AA)
+            y += line_height
+
+        put(f"Gaze tracker   model: {self.pipeline.model_type.upper()}", (255, 255, 255), 0.65)
+        put("Controls", (170, 170, 170))
+        for key, description, state_attr in self.KEY_HELP:
+            if state_attr is None:
+                put(f"[{key}] {description}", (200, 200, 200))
+            else:
+                is_on = getattr(self, state_attr)
+                put(f"[{key}] {description}: {'ON' if is_on else 'off'}",
+                    (0, 255, 100) if is_on else (200, 200, 200))
+        if gaze_pos is not None:
+            put("Face detected - tracking", (0, 255, 100))
+        else:
+            put("No face detected - look at the camera", (0, 100, 255))
 
     @staticmethod
     def _show_fullscreen(name, canvas):
@@ -216,12 +260,12 @@ class GazeTracker:
             self.log_calibration = []
             self.log_fixation_distance = []
             self.log_fixation = []
-            self.calibration.reset_filters()
+            self.pipeline.reset_filters()
             print("Logs and filters reset.")
         if key == ord('n') and self.calibration_test:
             self.current_stimulus = (self.current_stimulus + 1) % len(self.stimulus_positions)
             self.settle_frames_remaining = self.SETTLE_FRAMES
-            self.calibration.reset_output_filters()   # avoid dragging the last stimulus's value
+            self.pipeline.reset_output_filters()   # avoid dragging the last stimulus's value
             print(f"Advanced to stimulus {self.current_stimulus + 1}")
         if key == ord('c'):
             self.calibration_test = not self.calibration_test
@@ -249,7 +293,7 @@ class GazeTracker:
             frame = cv2.flip(frame, 1)   # MUST match the flip used during calibration
             canvas = np.zeros((self.screen_height, self.screen_width, 3), dtype=np.uint8)
 
-            face, gaze_pos = self.calibration.track(frame)
+            face, gaze_pos = self.pipeline.track(frame)
 
             if gaze_pos is not None:
                 px, py = gaze_pos
@@ -261,6 +305,8 @@ class GazeTracker:
                     self._log_gathering(px, py)
             if self.debug:
                 draw_debug_overlay(frame, face)
+            if not (self.calibration_test or self.fixation_test):
+                self._draw_help(frame, gaze_pos)
 
             self._render_test_windows(canvas, gaze_pos)
             cv2.imshow('Webcam', frame)
@@ -275,4 +321,9 @@ class GazeTracker:
 
 
 if __name__ == "__main__":
-    GazeTracker(Calibration.load()).run()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", choices=list(GazePipeline.MODEL_CLASSES), default="ols",
+                        help="which trained model to load (default: ols)")
+    GazeTracker(GazePipeline.load(parser.parse_args().model)).run()
