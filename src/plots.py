@@ -67,9 +67,14 @@ def plot_calibration_error_data(distances, threshold: float, save_path: str = No
     plt.show()
 
 
-def plot_gaze_scatter(log_calibration, stimulus_positions, save_path: str = None):
-    """Scatter plot of predicted gaze (red) vs stimulus targets (blue)."""
-    if not log_calibration:
+def plot_gaze_scatter(log_calibration, stimulus_positions, save_path: str = None,
+                      title: str = None, show: bool = True):
+    """Scatter plot of predicted gaze (red) vs stimulus targets (blue).
+
+    `log_calibration` rows are (pred_x, pred_y, target_x, target_y), one per frame.
+    With show=False the figure is saved (if save_path) and closed instead of displayed.
+    """
+    if len(log_calibration) == 0:
         print("No calibration data to plot.")
         return
 
@@ -84,13 +89,46 @@ def plot_gaze_scatter(log_calibration, stimulus_positions, save_path: str = None
     ax.scatter(stim_x, stim_y, c='blue', s=120, marker='o', zorder=5, label='Stimulus')
     ax.set_xlabel('Screen X (px)')
     ax.set_ylabel('Screen Y (px)')
-    ax.set_title('Gaze scatter vs stimulus positions')
+    ax.set_title(title or 'Gaze scatter vs stimulus positions')
     ax.invert_yaxis()
     ax.legend()
     fig.tight_layout()
     if save_path:
         utility.save_figure(fig, save_path)
-    plt.show()
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_gaze_scatter_panels(panels, stimulus_positions, save_path: str = None,
+                             title: str = None, show: bool = True):
+    """Stack several gaze scatters (one per model) in a n x 1 grid with shared axes.
+
+    `panels` is a list of (panel_title, log_calibration), rows (pred_x, pred_y, target_x, target_y).
+    Predicted gaze is red, stimulus targets are blue, as in `plot_gaze_scatter`.
+    """
+    stim = np.array(stimulus_positions, dtype=np.float64)
+    fig, axes = plt.subplots(len(panels), 1, figsize=(10, 6.2 * len(panels)), sharex=True, sharey=True,
+                             squeeze=False)
+    for ax, (panel_title, log_calibration) in zip(axes[:, 0], panels):
+        data = np.array(log_calibration, dtype=np.float64)
+        ax.scatter(data[:, 0], data[:, 1], c='red', s=10, alpha=0.4, label='Predicted gaze')
+        ax.scatter(stim[:, 0], stim[:, 1], c='blue', s=120, marker='o', zorder=5, label='Stimulus')
+        ax.set_ylabel('Screen Y (px)')
+        ax.set_title(panel_title)
+    axes[-1, 0].set_xlabel('Screen X (px)')
+    axes[0, 0].invert_yaxis()   # shared y axis: inverts every panel
+    axes[0, 0].legend()
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    if save_path:
+        utility.save_figure(fig, save_path)
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
 
 
 def plot_KDE(distances: np.ndarray, save_path: str = None):

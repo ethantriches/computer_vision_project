@@ -29,18 +29,22 @@ class OLS:
 
     Args:
         degree: polynomial degree n of the expansion (1 = linear).
-        ridge:  Tikhonov penalty; the intercept is never penalised.
+        ridge:  Tikhonov (L2) penalty; the intercept is never penalised.
+        lasso:  L1 penalty (sklearn objective 1/(2n) |y - Xw|^2 + lasso |w|_1, intercept not penalised).
+                When > 0 it replaces the ridge solve; 0 = off (default).
     """
 
     FEATURE_NAMES = ("lx", "ly", "rx", "ry", "yaw", "pitch", "roll")
     X_FEATURE_IDXS = (0, 2, 4)   # lx, rx, yaw
     Y_FEATURE_IDXS = (3, 5)      # ry, pitch
 
-    def __init__(self, degree: int = 1, ridge: float = 1e-3):
+    def __init__(self, degree: int = 1, ridge: float = 1e-3, lasso: float = 0.0):
         if degree < 1:
             raise ValueError(f"degree must be >= 1, got {degree}.")
         self.degree = degree
         self.ridge = ridge
+        self.lasso = lasso
+        self.feature_set = "v1"   # which src.features definition the training features came from
         self.feature_mean = None
         self.feature_std = None
         self.coeffs_x = None
@@ -67,6 +71,11 @@ class OLS:
         return (features - self.feature_mean) / self.feature_std
 
     def _ridge_solve(self, design, target):
+        if self.lasso > 0.0:
+            from sklearn.linear_model import Lasso   # imported here: only needed when the L1 penalty is used
+            solver = Lasso(alpha=self.lasso, fit_intercept=True, max_iter=100000, tol=1e-6, precompute=True)
+            solver.fit(design[:, 1:], target)         # column 0 is the intercept: handled by fit_intercept
+            return np.concatenate([[solver.intercept_], solver.coef_])
         if self.ridge <= 0.0:
             weights, *_ = np.linalg.lstsq(design, target, rcond=None)
             return weights
@@ -127,7 +136,7 @@ class OLS:
     def save(self, path):
         np.savez(
             path,
-            degree=self.degree, ridge=self.ridge,
+            degree=self.degree, ridge=self.ridge, lasso=self.lasso, feature_set=self.feature_set,
             feature_mean=self.feature_mean, feature_std=self.feature_std,
             coeffs_x=self.coeffs_x, coeffs_y=self.coeffs_y,
             gain_x=self.gain_x, gain_y=self.gain_y,
@@ -141,7 +150,9 @@ class OLS:
                 f"{path} was saved by an older model format. "
                 "Re-run `python -m src.calibration`."
             )
-        model = cls(degree=int(data["degree"]), ridge=float(data["ridge"]))
+        model = cls(degree=int(data["degree"]), ridge=float(data["ridge"]),
+                    lasso=float(data["lasso"]) if "lasso" in data.files else 0.0)
+        model.feature_set = str(data["feature_set"]) if "feature_set" in data.files else "v1"
         model.feature_mean = data["feature_mean"]
         model.feature_std = data["feature_std"]
         model.coeffs_x = data["coeffs_x"]

@@ -20,6 +20,7 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 from scipy.stats import trim_mean
 
 from src.regression import OLS
@@ -96,6 +97,62 @@ def plot_parameter(feature_idx, feature_name, rows, styles, screen_size, save_pa
     fig.tight_layout(rect=(0, 0.04, 1, 0.95))
     fig.savefig(save_path, dpi=150, facecolor=fig.get_facecolor())
     plt.close(fig)
+
+
+PAIR_VARIABLES = OLS.FEATURE_NAMES + ("screen_x", "screen_y")
+
+
+def plot_pair_matrix(features, targets, save_path, title):
+    """Pair-plot matrix of the gaze features and the screen coordinates (one row per frame).
+
+    Diagonal: 1D histogram. Lower triangle: scatter with a linear trend line
+    (and its correlation r). Upper triangle: 2D histogram.
+    """
+    data = np.column_stack([features, targets])
+    names = list(PAIR_VARIABLES)
+    n_vars = len(names)
+    sequential = LinearSegmentedColormap.from_list("sequential", [SURFACE, PERSON_COLOURS[0]])
+
+    fig, axes = plt.subplots(n_vars, n_vars, figsize=(2.1 * n_vars, 2.1 * n_vars), facecolor=SURFACE)
+    for row in range(n_vars):
+        for col in range(n_vars):
+            ax = axes[row, col]
+            ax.set_facecolor(SURFACE)
+            x, y = data[:, col], data[:, row]
+
+            if row == col:
+                ax.hist(x, bins=30, color=PERSON_COLOURS[0], alpha=0.85)
+                ax.tick_params(labelleft=False, left=False)
+            elif row > col:
+                ax.scatter(x, y, s=3, alpha=0.15, color=PERSON_COLOURS[0], linewidths=0, rasterized=True)
+                if x.std() > 0 and y.std() > 0:
+                    slope, intercept = np.polyfit(x, y, 1)
+                    x_ends = np.array([x.min(), x.max()])
+                    ax.plot(x_ends, slope * x_ends + intercept, color=PERSON_COLOURS[1], lw=1.6)
+                    ax.text(0.05, 0.93, f"r = {np.corrcoef(x, y)[0, 1]:+.2f}", transform=ax.transAxes,
+                            fontsize=8, va="top", color=INK)
+            else:
+                ax.hist2d(x, y, bins=30, cmap=sequential)
+
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            for side in ("left", "bottom"):
+                ax.spines[side].set_color(GRID)
+            ax.tick_params(labelsize=7, colors=MUTED, labelbottom=(row == n_vars - 1),
+                           labelleft=(col == 0 and row != 0))
+            if row == n_vars - 1:
+                ax.set_xlabel(names[col], fontsize=9, color=INK)
+            if col == 0:
+                ax.set_ylabel(names[row], fontsize=9, color=INK)
+
+    fig.suptitle(title, color=INK, fontsize=14, x=0.01, ha="left")
+    fig.text(0.01, 0.005, "Diagonal: histogram | lower: scatter + linear trend | upper: 2D histogram",
+             fontsize=9, color=MUTED)
+    fig.tight_layout(rect=(0, 0.012, 1, 0.98))
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    fig.savefig(save_path, dpi=100, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    print(f"Saved data-shape matrix to {save_path}")
 
 
 def main():

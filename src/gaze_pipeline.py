@@ -15,7 +15,8 @@ import numpy as np
 
 from src import utility
 from src.landmarks import Landmarks
-from src.gaze import extract_gaze_features_from_dict, FEATURE_DIM
+from src.gaze import FEATURE_DIM
+from src.features import features_from_face
 from src.regression import OLS
 from src.NeuralNetwork import MLPRegressor
 from src.filters import MultiOneEuroFilter
@@ -44,6 +45,7 @@ class GazePipeline:
         self.model_path = self.MODEL_PATHS[model_type]
         self.model = model if model is not None else self.MODEL_CLASSES[model_type]()
         self.landmarks = landmarks if landmarks is not None else Landmarks()
+        self.feature_set = getattr(self.model, "feature_set", "v1")   # must match how the model was trained
         self.screen_width, self.screen_height = utility.get_screen_resolution()
 
         self.feature_filter = MultiOneEuroFilter(
@@ -71,7 +73,7 @@ class GazePipeline:
         """
         timestamp = time.perf_counter() if timestamp is None else timestamp
         face = self.landmarks.detect(frame)
-        raw_features = extract_gaze_features_from_dict(face)
+        raw_features = features_from_face(face, self.feature_set)
         if raw_features is None:
             return face, None
 

@@ -282,7 +282,7 @@ class GazeTracker:
     # --- Main loop ---------------------------------------------------------
 
     def run(self):
-        cap = cv2.VideoCapture(0)
+        cap = utility.open_camera()
         cv2.namedWindow('Webcam', cv2.WINDOW_NORMAL)
 
         while cap.isOpened():

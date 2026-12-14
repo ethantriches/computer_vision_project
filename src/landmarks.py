@@ -41,6 +41,8 @@ RIGHT_CORNER = (33, 133)
 RIGHT_TOP = 159
 RIGHT_BOTTOM = 145
 
+N_BLENDSHAPES = 52
+
 
 class Landmarks:
     """MediaPipe FaceLandmarker wrapper returning iris, eye refs and head pose."""
@@ -52,11 +54,12 @@ class Landmarks:
             print("Done.")
         opts = vision.FaceLandmarkerOptions(
             base_options=python.BaseOptions(model_asset_path=model_path),
-            output_face_blendshapes=False,
+            output_face_blendshapes=True,
             output_facial_transformation_matrixes=True,
             num_faces=1,
         )
         self.landmarker = vision.FaceLandmarker.create_from_options(opts)
+        self.blendshape_names = []   # filled on the first detection (52 MediaPipe names)
 
     @staticmethod
     def extract_head_pose(transformation_matrix):
@@ -87,10 +90,17 @@ class Landmarks:
         """Extract iris, eye refs and head pose from one BGR frame.
 
         Returns a dict with keys:
-            left_iris, right_iris     : (x, y) pixel tuples (iris centres)
-            lcL, rcL, lcR, rcR        : eye corner pixel tuples
-            topL, botL, topR, botR    : upper/lower lid pixel tuples
+            left_iris, right_iris     : (x, y) pixel tuples (iris centres), sub-pixel floats
+            lcL, rcL, lcR, rcR        : eye corner pixel tuples (floats)
+            topL, botL, topR, botR    : upper/lower lid pixel tuples (floats)
             yaw, pitch, roll          : head pose in radians (floats)
+            raw_landmarks             : (478, 3) float32, MediaPipe normalised x, y, z of every landmark
+            blendshapes               : (52,) float32 blendshape scores (NaN if unavailable)
+            transform                 : (4, 4) float32 canonical-face -> camera matrix (NaN if unavailable)
+            frame_size                : (width, height) of the frame in pixels
+
+        Pixel positions are NOT rounded: the vertical iris movement is well below one pixel, so
+        rounding would remove it. Cast to int only for drawing.
 
         Returns None if no face was detected.
         """
@@ -105,16 +115,23 @@ class Landmarks:
         lm = result.face_landmarks[0]
 
         def pixel(idx):
-            return int(lm[idx].x * w), int(lm[idx].y * h)
+            return lm[idx].x * w, lm[idx].y * h
 
         def iris_centre(idxs):
-            return (int(sum(lm[i].x for i in idxs) / len(idxs) * w),
-                    int(sum(lm[i].y for i in idxs) / len(idxs) * h))
+            return (sum(lm[i].x for i in idxs) / len(idxs) * w,
+                    sum(lm[i].y for i in idxs) / len(idxs) * h)
 
         transform = None
         if result.facial_transformation_matrixes:
             transform = result.facial_transformation_matrixes[0]
         yaw, pitch, roll = self.extract_head_pose(transform)
+
+        blendshapes = np.full(N_BLENDSHAPES, np.nan, dtype=np.float32)
+        if result.face_blendshapes:
+            categories = result.face_blendshapes[0]
+            if not self.blendshape_names:
+                self.blendshape_names = [c.category_name for c in categories]
+            blendshapes = np.array([c.score for c in categories], dtype=np.float32)
 
         return {
             "left_iris": iris_centre(LEFT_IRIS),
@@ -124,4 +141,9 @@ class Landmarks:
             "topL": pixel(LEFT_TOP), "botL": pixel(LEFT_BOTTOM),
             "topR": pixel(RIGHT_TOP), "botR": pixel(RIGHT_BOTTOM),
             "yaw": yaw, "pitch": pitch, "roll": roll,
+            "raw_landmarks": np.array([[p.x, p.y, p.z] for p in lm], dtype=np.float32),
+            "blendshapes": blendshapes,
+            "transform": (np.asarray(transform, dtype=np.float32) if transform is not None
+                          else np.full((4, 4), np.nan, dtype=np.float32)),
+            "frame_size": (w, h),
         }
