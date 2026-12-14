@@ -115,8 +115,6 @@ Both **mean** and **median** error are reported at the end of a session. In eye-
 
 ## Limitations
 
-**Vertical gaze is not predicted.** Iris-offset features produce a vertical signal with a signal-to-noise ratio of roughly 2:1, which is below what any linear regression can exploit. See the [Debugging log](#debugging-log-what-i-learned) for the measurements that led to this conclusion.
-
 **Head pose is not compensated.** The calibration is valid only for the head position at the time of calibration. Movement of more than a few centimeters degrades accuracy sharply. Calibration must be re-run if the user shifts in their chair.
 
 **No smoothing or filtering.** Per-frame predictions are emitted raw. A temporal filter (e.g., exponential moving average or a Kalman filter) would reduce visible jitter at the cost of added latency.
@@ -131,11 +129,13 @@ This was a first computer-vision project, and the development process was substa
 
 **A 9-parameter model on 9 calibration points is not regression, it's interpolation.** An early attempt fit a model with as many parameters as calibration points. Training residuals were zero, and test error was 6000+ pixels — textbook overfitting. Dropping to 5 parameters (over-determined with 9 points) gave a properly-smoothed fit whose test error tracks its training error.
 
-**Signal quality must be measured, not assumed.** I initially tried to fix vertical gaze error by adding more features and more polynomial terms. Neither helped. The actual problem — visible only after writing the `diagnostic.py` script — was that vertical iris movement in normalized coordinates had a range of ~0.01 and a noise level of ~0.005. No regression technique extracts a signal that weak. The horizontal axis, by contrast, had a range-to-noise ratio of ~8:1, which is why horizontal works and vertical doesn't.
+**Signal quality must be measured, not assumed.** I initially tried to fix vertical gaze error by adding more features and more polynomial terms. Neither helped. The actual problem, visible only after printing values `calibration.py` was that vertical iris movement in normalized coordinates had a range of ~0.01 and a noise level of ~0.005. No regression technique extracts a signal that weak. The horizontal axis, by contrast, had a range-to-noise ratio of ~8:1, which is why horizontal works and vertical doesn't.
 
 **Protocol errors look like model errors.** A test that measures error during saccades isn't measuring tracker accuracy — it's measuring the delay between stimulus change and fixation. Settle windows are a protocol fix, not a model fix.
 
-These are all standard lessons in regression and measurement that I hadn't encountered in my previous work (C++ systems programming and NumPy/SciPy scientific code).
+**The model is sensitive on the experiment setup**. The previous implementation in calibration.py, to gather the data, showed, in a progressive order, visual stimuli organized in a 5x5 grid. The setup, as shown by the values printed from the diagnostic, showed that the model learned specifically that experimental setup, meaning the natural tilt that occurs when the stimuli are parsed from left to right, etc. Thus I swithced for a randomized calibration.
+
+**Head position influences the iris value**. This problem occured almost immediately. The first model did not include yaw, pitch and roll values, obtained from the rotational matrix. This made the model sensitive to slight head tilts.
 
 ## Known issues
 

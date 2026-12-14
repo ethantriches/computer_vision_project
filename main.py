@@ -1,4 +1,4 @@
-"""Gaze tracking main loop.
+"""Gaze tracking main loop (2D prediction).
 
 Run from the project root:  python main.py
 
@@ -7,284 +7,272 @@ Keys:
     d - toggle debug overlays on webcam preview
     s - toggle GATHERING_DATA (saves gaze trace to file)
     r - reset gathered log
-    c - toggle CALIBRATION_TEST (cycles stimuli and measures error)
+    c - toggle CALIBRATION_TEST (cycles stimuli, measures 2D error)
     n - next stimulus in CALIBRATION_TEST mode
     f - toggle FIXATION_TEST (single centre fixation point)
 """
 
 import os
 import time
+
 import cv2
 import numpy as np
-from collections import deque
-from scipy.signal import savgol_filter
 
 from src import utility, plots, statistics
-from src.landmarks import make_landmarker, get_iris_positions
-from src.gaze import extract_gaze_features, normalise_iris, calculate_pitch, calculate_yaw
-from src.regression import load_coefficients, apply_polynomial
+from src.calibration import Calibration
+from src.gaze import draw_debug_overlay
 
 
-DEBUG = False
-GATHERING_DATA = False
-CALIBRATION_TEST = False
-FIXATION_TEST = False
-SKIP_FRAMES = 10
-FRAME_GATHERING = 50
+class GazeTracker:
+    SKIP_FRAMES = 10
+    FRAME_GATHERING = 50
+    STIMULUS_SIZE = 30
+    ERROR_THRESHOLD_PX = 200
+    SETTLE_FRAMES = 60
 
-SCREEN_WIDTH, SCREEN_HEIGHT = utility.get_screen_resolution()
+    def __init__(self, calibration: Calibration):
+        self.calibration = calibration
+        self.screen_width = calibration.screen_width
+        self.screen_height = calibration.screen_height
 
-STIMULUS_SIZE = 30
-FIXATION_POINT = (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2)
-STIMULUS_POSITIONS = [
-    (int(SCREEN_WIDTH * 0.10), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.30), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.50), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.70), SCREEN_HEIGHT // 2),
-    (int(SCREEN_WIDTH * 0.90), SCREEN_HEIGHT // 2),
-]
+        self.fixation_point = (self.screen_width // 2, self.screen_height // 2)
+        # 3x3 stimulus grid
+        self.stimulus_positions = [
+            (int(self.screen_width * x), int(self.screen_height * y))
+            for y in (0.10, 0.50, 0.90) for x in (0.10, 0.50, 0.90)
+        ]
 
-ERROR_THRESHOLD_PX = 200
-SETTLE_FRAMES = 60
-SMOOTH_WINDOW = 5 #for Savitzky-Golay filter (must be odd and <= number of samples)
+        self.debug = False
+        self.gathering_data = False
+        self.calibration_test = False
+        self.fixation_test = False
 
+        self.gathering_frame_count = 0
+        self.current_stimulus = 0
+        self.settle_frames_remaining = 0
 
-def main():
-    cap = cv2.VideoCapture(0)
-    landmarker = make_landmarker()
+        self.log_position = []
+        self.log_distance = []
+        self.log_calibration = []
+        self.log_fixation_distance = []
+        self.log_fixation = []
 
-    coeffs_x = load_coefficients("data/calibration/poly_coeffs.npz")
+    # --- Per-frame logging -------------------------------------------------
 
-    global DEBUG, GATHERING_DATA, CALIBRATION_TEST, FIXATION_TEST
+    def _log_calibration_test(self, px, py):
+        if self.settle_frames_remaining > 0:
+            return
+        target = self.stimulus_positions[self.current_stimulus]
+        dist = utility.gaze_distance(px, py, target[0], target[1])
+        self.log_distance.append(dist)
+        self.log_calibration.append((px, py, target[0], target[1]))
+        print(f"px={px}, py={py}, target={target}, dist={dist:.1f}px")
 
-    log_position = []
-    log_distance = []
-    log_calibration = []
-    log_fixation_distance = []
-    log_fixation = []
+    def _log_fixation_test(self, px, py):
+        dist = utility.gaze_distance(px, py, *self.fixation_point)
+        self.log_fixation_distance.append(dist)
+        self.log_fixation.append((px, py, *self.fixation_point))
 
-    gathering_frame_count = 0
-    current_stimulus = 0
-    settle_frames_remaining = 0
-    x_buffer = deque(maxlen=SMOOTH_WINDOW)
+    def _log_gathering(self, px, py):
+        end = self.SKIP_FRAMES + self.FRAME_GATHERING
+        if self.SKIP_FRAMES <= self.gathering_frame_count < end:
+            self.log_position.append((px, py))
+        elif self.gathering_frame_count == end:
+            os.makedirs("data/logs", exist_ok=True)
+            fname = f"data/logs/gaze_trace_{int(time.time())}.npy"
+            np.save(fname, np.array(self.log_position))
+            print(f"Saved {len(self.log_position)} samples to {fname}")
+            self.gathering_data = False
+            self.log_position = []
+            self.gathering_frame_count = 0
+        self.gathering_frame_count += 1
 
-    cv2.namedWindow('Webcam', cv2.WINDOW_NORMAL)
+    # --- Drawing -----------------------------------------------------------
 
-    while cap.isOpened():
-        ok, frame = cap.read()
-        if not ok:
-            break
+    def _draw_stimulus(self, canvas, centre, message, gaze_pos, extra_text=None):
+        cv2.circle(canvas, centre, self.STIMULUS_SIZE, (255, 0, 0), -1)
+        cv2.circle(canvas, centre, 4, (255, 255, 255), -1)
+        cv2.putText(canvas, message, (40, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (200, 200, 200), 2)
+        if extra_text is not None:
+            cv2.putText(canvas, extra_text, (40, 110),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 200, 255), 2)
+        elif gaze_pos is not None:
+            cv2.circle(canvas, gaze_pos, 8, (0, 255, 0), -1)
 
-        # MUST match the flip used during calibration
-        frame = cv2.flip(frame, 1)
+    @staticmethod
+    def _show_fullscreen(name, canvas):
+        cv2.namedWindow(name, cv2.WND_PROP_FULLSCREEN)
+        cv2.setWindowProperty(name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        cv2.imshow(name, canvas)
 
-        canvas = np.zeros((SCREEN_HEIGHT, SCREEN_WIDTH, 3), dtype=np.uint8)
+    @staticmethod
+    def _close_window(name):
+        try:
+            if cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) >= 1:
+                cv2.destroyWindow(name)
+        except cv2.error:
+            pass
 
-        (left, right,
-         lcL, rcL, lcR, rcR,
-         topL, botL, topR, botR) = get_iris_positions(frame, landmarker)
-
-        px, py = None, None
-
-        if left is not None and right is not None:
-            features = extract_gaze_features(
-                left, right, lcL, rcL, lcR, rcR, topL, botL, topR, botR
-            )
-            if features is not None:
-                raw_x = apply_polynomial(features, coeffs_x)
-                x_buffer.append(raw_x)
-                if len(x_buffer) == SMOOTH_WINDOW:
-                    smoothed = savgol_filter(list(x_buffer), SMOOTH_WINDOW, 2)
-                    mapped_x = smoothed[-1]
-                else:
-                    mapped_x = raw_x
-                px, py = int(mapped_x), SCREEN_HEIGHT // 2
-
-                if CALIBRATION_TEST and settle_frames_remaining == 0:
-                    target = STIMULUS_POSITIONS[current_stimulus]
-                    d = abs(px - target[0])
-                    log_distance.append(d)
-                    log_calibration.append((px, py, target[0], target[1]))
-                    print(f"px={px}, py={py}, target={target}, distance={d:.1f}px")
-
-                if FIXATION_TEST:
-                    d = abs(px - FIXATION_POINT[0])
-                    log_fixation_distance.append(d)
-                    log_fixation.append((px, py, FIXATION_POINT[0], FIXATION_POINT[1]))
-
-                if GATHERING_DATA:
-                    if SKIP_FRAMES <= gathering_frame_count < SKIP_FRAMES + FRAME_GATHERING:
-                        log_position.append((px, py))
-                    elif gathering_frame_count == SKIP_FRAMES + FRAME_GATHERING:
-                        os.makedirs("data/logs", exist_ok=True)
-                        fname = f"data/logs/gaze_trace_{int(time.time())}.npy"
-                        np.save(fname, np.array(log_position))
-                        print(f"Saved {len(log_position)} samples to {fname}")
-                        GATHERING_DATA = False
-                        log_position = []
-                        gathering_frame_count = 0
-                    gathering_frame_count += 1
-
-                if DEBUG:
-                    norm_L = normalise_iris(left, lcL, rcL, topL, botL)
-                    norm_R = normalise_iris(right, lcR, rcR, topR, botR)
-                    if norm_L is not None and norm_R is not None:
-                        length = 50
-                        yaw_L = calculate_yaw(norm_L[0])
-                        pitch_L = calculate_pitch(norm_L[1])
-                        yaw_R = calculate_yaw(norm_R[0])
-                        pitch_R = calculate_pitch(norm_R[1])
-                        end_L = (int(left[0] + length * np.sin(yaw_L)),
-                                 int(left[1] - length * np.sin(pitch_L)))
-                        end_R = (int(right[0] + length * np.sin(yaw_R)),
-                                 int(right[1] - length * np.sin(pitch_R)))
-                        cv2.arrowedLine(frame, left, end_L, (0, 0, 255), 2)
-                        cv2.arrowedLine(frame, right, end_R, (0, 0, 255), 2)
-                        cv2.circle(frame, left, 5, (0, 255, 0), -1)
-                        cv2.circle(frame, right, 5, (0, 255, 0), -1)
-
-        if CALIBRATION_TEST:
-            if settle_frames_remaining > 0:
-                settle_frames_remaining -= 1
-            target = STIMULUS_POSITIONS[current_stimulus]
-            cv2.circle(canvas, target, STIMULUS_SIZE, (255, 0, 0), -1)
-            cv2.circle(canvas, target, 4, (255, 255, 255), -1)
-            cv2.putText(
-                canvas,
-                f"Stimulus {current_stimulus + 1}/{len(STIMULUS_POSITIONS)}  "
+    def _render_test_windows(self, canvas, gaze_pos):
+        if self.calibration_test:
+            if self.settle_frames_remaining > 0:
+                self.settle_frames_remaining -= 1
+            self._draw_stimulus(
+                canvas, self.stimulus_positions[self.current_stimulus],
+                f"Stimulus {self.current_stimulus + 1}/{len(self.stimulus_positions)}  "
                 f"(press 'n' for next, 'c' to finish)",
-                (40, 60),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (200, 200, 200), 2,
+                gaze_pos,
+                f"Settling... {self.settle_frames_remaining}"
+                if self.settle_frames_remaining > 0 else None,
             )
-            if settle_frames_remaining > 0:
-                cv2.putText(
-                    canvas,
-                    f"Settling... {settle_frames_remaining}",
-                    (40, 110),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 200, 255), 2,
-                )
-            elif px is not None:
-                cv2.circle(canvas, (px, py), 8, (0, 255, 0), -1)
-
-            cv2.namedWindow('Calibration Test', cv2.WND_PROP_FULLSCREEN)
-            cv2.setWindowProperty(
-                'Calibration Test',
-                cv2.WND_PROP_FULLSCREEN,
-                cv2.WINDOW_FULLSCREEN,
-            )
-            cv2.imshow('Calibration Test', canvas)
+            self._show_fullscreen('Calibration Test', canvas)
         else:
-            try:
-                if cv2.getWindowProperty('Calibration Test', cv2.WND_PROP_VISIBLE) >= 1:
-                    cv2.destroyWindow('Calibration Test')
-            except cv2.error:
-                pass
+            self._close_window('Calibration Test')
 
-        if FIXATION_TEST:
-            cv2.circle(canvas, FIXATION_POINT, STIMULUS_SIZE, (255, 0, 0), -1)
-            cv2.circle(canvas, FIXATION_POINT, 4, (255, 255, 255), -1)
-            cv2.putText(
-                canvas,
-                "Fixation test  (press 'f' to finish)",
-                (40, 60),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (200, 200, 200), 2,
-            )
-            if px is not None:
-                cv2.circle(canvas, (px, py), 8, (0, 255, 0), -1)
-
-            cv2.namedWindow('Fixation Test', cv2.WND_PROP_FULLSCREEN)
-            cv2.setWindowProperty(
-                'Fixation Test',
-                cv2.WND_PROP_FULLSCREEN,
-                cv2.WINDOW_FULLSCREEN,
-            )
-            cv2.imshow('Fixation Test', canvas)
+        if self.fixation_test:
+            self._draw_stimulus(canvas, self.fixation_point,
+                                "Fixation test  (press 'f' to finish)", gaze_pos)
+            self._show_fullscreen('Fixation Test', canvas)
         else:
-            try:
-                if cv2.getWindowProperty('Fixation Test', cv2.WND_PROP_VISIBLE) >= 1:
-                    cv2.destroyWindow('Fixation Test')
-            except cv2.error:
-                pass
+            self._close_window('Fixation Test')
 
-        cv2.imshow('Webcam', frame)
-        key = cv2.waitKey(1) & 0xFF
+    # --- Reports -----------------------------------------------------------
 
+    def _print_error_summary(self, label, distances):
+        err_rate = statistics.compute_error_rate(distances, threshold=self.ERROR_THRESHOLD_PX)
+        print(f"{label}: {len(distances)}")
+        print(f"Mean 2D error: {statistics.compute_mean_error(distances):.1f} px")
+        print(f"Median 2D error: {float(np.median(distances)):.1f} px")
+        print(f"Error rate (> {self.ERROR_THRESHOLD_PX}px): {err_rate:.1f}%")
+
+    def _finish_calibration_test(self):
+        self._print_error_summary("Samples", self.log_distance)
+
+        arr = np.array(self.log_calibration, dtype=np.float64)
+        for name, pred, targ in (("X", arr[:, 0], arr[:, 2]),
+                                 ("Y", arr[:, 1], arr[:, 3])):
+            slope, intercept = np.polyfit(targ, pred, 1)
+            ss_res = np.sum((pred - (slope * targ + intercept)) ** 2)
+            ss_tot = np.sum((pred - pred.mean()) ** 2)
+            r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+            print(f"{name}: slope={slope:.3f} (ideal 1.0)  "
+                  f"intercept={intercept:.1f}  R^2={r2:.3f}")
+
+        ts = int(time.time())
+        plots.plot_calibration_error_data(
+            self.log_distance, threshold=self.ERROR_THRESHOLD_PX,
+            save_path=f"calibration_error_{ts}.png",
+        )
+        plots.plot_gaze_scatter(
+            self.log_calibration, self.stimulus_positions,
+            save_path=f"calibration_scatter_{ts}.png",
+        )
+        self.log_distance = []
+        self.log_calibration = []
+        self.current_stimulus = 0
+
+    def _finish_fixation_test(self):
+        self._print_error_summary("Fixation samples", self.log_fixation_distance)
+
+        ts = int(time.time())
+        plots.plot_calibration_error_data(
+            self.log_fixation_distance, threshold=self.ERROR_THRESHOLD_PX,
+            save_path=f"fixation_error_{ts}.png",
+        )
+        plots.plot_KDE(self.log_fixation_distance, save_path=f"fixation_kde_{ts}.png")
+        plots.plot_gaze_scatter(
+            self.log_fixation, [self.fixation_point],
+            save_path=f"fixation_scatter_{ts}.png",
+        )
+        fix_arr = np.array(self.log_fixation, dtype=np.float64)
+        plots.plot_residual_error_x(
+            fix_arr[:, 2], fix_arr[:, 0], save_path=f"fixation_residual_x_{ts}.png",
+        )
+        plots.plot_residual_error_y(
+            fix_arr[:, 3], fix_arr[:, 1], save_path=f"fixation_residual_y_{ts}.png",
+        )
+        self.log_fixation_distance = []
+        self.log_fixation = []
+
+    # --- Keys --------------------------------------------------------------
+
+    def _handle_key(self, key) -> bool:
+        """Apply a keypress. Returns False when the loop should stop."""
         if key == ord('q'):
-            break
+            return False
         if key == ord('d'):
-            DEBUG = not DEBUG
-            print(f"DEBUG mode: {DEBUG}")
+            self.debug = not self.debug
+            print(f"DEBUG mode: {self.debug}")
         if key == ord('s'):
-            GATHERING_DATA = not GATHERING_DATA
-            gathering_frame_count = 0
-            if GATHERING_DATA:
-                log_position = []
-            print(f"GATHERING_DATA mode: {GATHERING_DATA}")
+            self.gathering_data = not self.gathering_data
+            self.gathering_frame_count = 0
+            if self.gathering_data:
+                self.log_position = []
+            print(f"GATHERING_DATA mode: {self.gathering_data}")
         if key == ord('r'):
-            log_position = []
-            log_distance = []
-            print("Logs reset.")
-        if key == ord('n') and CALIBRATION_TEST:
-            current_stimulus = (current_stimulus + 1) % len(STIMULUS_POSITIONS)
-            settle_frames_remaining = SETTLE_FRAMES
-            print(f"Advanced to stimulus {current_stimulus + 1}")
+            self.log_position = []
+            self.log_distance = []
+            self.log_calibration = []
+            self.log_fixation_distance = []
+            self.log_fixation = []
+            self.calibration.reset_filters()
+            print("Logs and filters reset.")
+        if key == ord('n') and self.calibration_test:
+            self.current_stimulus = (self.current_stimulus + 1) % len(self.stimulus_positions)
+            self.settle_frames_remaining = self.SETTLE_FRAMES
+            self.calibration.reset_output_filters()   # avoid dragging the last stimulus's value
+            print(f"Advanced to stimulus {self.current_stimulus + 1}")
         if key == ord('c'):
-            CALIBRATION_TEST = not CALIBRATION_TEST
-            if not CALIBRATION_TEST and log_distance:
-                err_rate = statistics.compute_error_rate(
-                    log_distance, threshold=ERROR_THRESHOLD_PX
-                )
-                mean_err = statistics.compute_mean_error(log_distance)
-                median_err = float(np.median(log_distance))
-                print(f"Samples: {len(log_distance)}")
-                print(f"Mean error: {mean_err:.1f} px")
-                print(f"Median error: {median_err:.1f} px")
-                print(f"Error rate (> {ERROR_THRESHOLD_PX}px): {err_rate:.1f}%")
-                arr = np.array(log_calibration, dtype=np.float64)
-                pred_x = arr[:, 0]
-                targ_x = arr[:, 2]
-                slope, intercept = np.polyfit(targ_x, pred_x, 1)
-                ss_res = np.sum((pred_x - (slope * targ_x + intercept)) ** 2)
-                ss_tot = np.sum((pred_x - pred_x.mean()) ** 2)
-                r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-                print(f"Predicted-vs-target slope: {slope:.3f}  (ideal = 1.0)")
-                print(f"Predicted-vs-target intercept: {intercept:.1f} px")
-                print(f"R^2: {r_squared:.3f}")
-                plots.plot_calibration_error_data(
-                    log_distance, threshold=ERROR_THRESHOLD_PX,
-                )
-                plots.plot_gaze_scatter(log_calibration, STIMULUS_POSITIONS)
-                log_distance = []
-                log_calibration = []
-                current_stimulus = 0
-            print(f"CALIBRATION_TEST mode: {CALIBRATION_TEST}")
+            self.calibration_test = not self.calibration_test
+            if not self.calibration_test and self.log_distance:
+                self._finish_calibration_test()
+            print(f"CALIBRATION_TEST mode: {self.calibration_test}")
         if key == ord('f'):
-            FIXATION_TEST = not FIXATION_TEST
-            if not FIXATION_TEST and log_fixation_distance:
-                err_rate = statistics.compute_error_rate(
-                    log_fixation_distance, threshold=ERROR_THRESHOLD_PX
-                )
-                mean_err = statistics.compute_mean_error(log_fixation_distance)
-                median_err = float(np.median(log_fixation_distance))
-                print(f"Fixation samples: {len(log_fixation_distance)}")
-                print(f"Mean error: {mean_err:.1f} px")
-                print(f"Median error: {median_err:.1f} px")
-                print(f"Error rate (> {ERROR_THRESHOLD_PX}px): {err_rate:.1f}%")
-                plots.plot_calibration_error_data(
-                    log_fixation_distance, threshold=ERROR_THRESHOLD_PX,
-                )
-                plots.plot_KDE(log_fixation_distance)
-                plots.plot_gaze_scatter(log_fixation, [FIXATION_POINT])
-                log_fixation_distance = []
-                log_fixation = []
-            print(f"FIXATION_TEST mode: {FIXATION_TEST}")
+            self.fixation_test = not self.fixation_test
+            if not self.fixation_test and self.log_fixation_distance:
+                self._finish_fixation_test()
+            print(f"FIXATION_TEST mode: {self.fixation_test}")
+        return True
 
-        if cv2.getWindowProperty('Webcam', cv2.WND_PROP_VISIBLE) < 1:
-            break
+    # --- Main loop ---------------------------------------------------------
 
-    cap.release()
-    cv2.destroyAllWindows()
+    def run(self):
+        cap = cv2.VideoCapture(0)
+        cv2.namedWindow('Webcam', cv2.WINDOW_NORMAL)
+
+        while cap.isOpened():
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            frame = cv2.flip(frame, 1)   # MUST match the flip used during calibration
+            canvas = np.zeros((self.screen_height, self.screen_width, 3), dtype=np.uint8)
+
+            face, gaze_pos = self.calibration.track(frame)
+
+            if gaze_pos is not None:
+                px, py = gaze_pos
+                if self.calibration_test:
+                    self._log_calibration_test(px, py)
+                if self.fixation_test:
+                    self._log_fixation_test(px, py)
+                if self.gathering_data:
+                    self._log_gathering(px, py)
+            if self.debug:
+                draw_debug_overlay(frame, face)
+
+            self._render_test_windows(canvas, gaze_pos)
+            cv2.imshow('Webcam', frame)
+
+            if not self._handle_key(cv2.waitKey(1) & 0xFF):
+                break
+            if cv2.getWindowProperty('Webcam', cv2.WND_PROP_VISIBLE) < 1:
+                break
+
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
-    main()
+    GazeTracker(Calibration.load()).run()
