@@ -1,180 +1,183 @@
-"""Gaze-to-screen regression (2D).
+"""Gaze-to-screen regression (2D), ordinary least squares on polynomial terms.
 
-X and Y axes are fitted with separate design matrices because their signal
-sources are fundamentally different:
+X and Y are fitted independently, each from the raw features that physically
+drive that axis:
 
-    X model  →  (1, lx, rx, mean_x, yaw, lx·rx)        6 params
-    Y model  →  (1, ry, pitch, pitch²)                  4 params
+    X model  ->  lx, rx, yaw      (iris horizontal offsets + head yaw)
+    Y model  ->  ry, pitch        (right iris vertical offset + head pitch)
 
-X axis
-* lx and rx individually lets the model pick up on small eye-direction
-  asymmetries; mean_x provides a low-variance, low-noise anchor.
-* yaw is the dominant horizontal head-rotation correlate.
-* lx·rx interaction amplifies the common-mode gaze signal relative to
-  uncorrelated per-eye landmark jitter.
+Per-axis feature choices come from diagnostics on this hardware setup:
+* ly has essentially zero vertical variance (std ~ 0.003) and only adds noise.
+* pitch is the primary Y signal; ry is a weak but genuine anchor.
+* yaw is excluded from Y: it spuriously correlated with Y under row-by-row
+  calibration order (fixed by randomising the order).
+* roll projects equally onto both axes and is excluded from both.
 
-Y axis — driven by diagnostics on this hardware setup
-* ly (left iris vertical) std ≈ 0.003, essentially constant across the full
-  screen height; including it only adds a noise parameter.
-* ry (right iris vertical) std ≈ 0.003, corr≈+0.30 with screen_y — weak
-  but genuine; kept as a pure-iris anchor.
-* pitch is the primary Y signal (corr≈+0.77). It is the only feature with
-  real discriminating power for the vertical axis at this distance.
-* pitch² captures the tan-projection nonlinearity across the ~28° vertical
-  visual angle. Without it the linear model over-predicts the extremes.
-* yaw is deliberately excluded: it spuriously correlated with Y due to the
-  scan-order artifact (row-by-row collection caused yaw drift to track row
-  index). Randomising calibration order removes this artifact.
-* roll excluded — projects equally onto both axes, adds parameters without
-  improving generalisation.
-* 4 parameters with 25 calibration points = 21 DOF: well-determined.
-
-A moderate ridge penalty (default 1e-3) keeps the solve stable when head-pose
-columns have low variance. The gain-correction step absorbs any residual
-systematic compression or offset.
+The selected features are standardised (statistics learned at fit time and
+stored in the model), expanded into all monomials up to `degree`, and solved
+with a light ridge penalty. A final 1-D linear gain correction per axis
+absorbs any residual systematic compression or offset.
 """
+
+from itertools import combinations_with_replacement
 
 import numpy as np
 
 
-# --- Design rows -----------------------------------------------------------
+class OLS:
+    """Polynomial least-squares map from a 7D gaze feature vector to (x, y) px.
 
-def _design_row_x(features):
-    """6-element design row for the X axis."""
-    f = np.asarray(features, dtype=np.float64).reshape(7)
-    lx, _ly, rx, _ry, yaw, _pitch, _roll = f
-    mean_x = (lx + rx) / 2.0
-    return np.array([1.0, lx, rx, mean_x, yaw, lx * rx])
-
-
-def _design_row_y(features):
-    """4-element design row for the Y axis.
-
-    Only pitch, pitch² and ry are used — ly has essentially zero vertical
-    variance on this setup (std ≈ 0.003, 7× smaller than lx).
+    Args:
+        degree: polynomial degree n of the expansion (1 = linear).
+        ridge:  Tikhonov (L2) penalty; the intercept is never penalised.
+        lasso:  L1 penalty (sklearn objective 1/(2n) |y - Xw|^2 + lasso |w|_1, intercept not penalised).
+                When > 0 it replaces the ridge solve; 0 = off (default).
     """
-    f = np.asarray(features, dtype=np.float64).reshape(7)
-    _lx, _ly, _rx, ry, _yaw, pitch, _roll = f
-    return np.array([1.0, ry, pitch, pitch ** 2])
 
+    FEATURE_NAMES = ("lx", "ly", "rx", "ry", "yaw", "pitch", "roll")
+    X_FEATURE_IDXS = (0, 2, 4)   # lx, rx, yaw
+    Y_FEATURE_IDXS = (3, 5)      # ry, pitch
 
-def build_design_matrices(feature_matrix):
-    """Return (Ax shape (N,6), Ay shape (N,4)) from an (N,7) feature matrix."""
-    F = np.asarray(feature_matrix, dtype=np.float64)
-    Ax = np.vstack([_design_row_x(row) for row in F])
-    Ay = np.vstack([_design_row_y(row) for row in F])
-    return Ax, Ay
+    def __init__(self, degree: int = 1, ridge: float = 1e-3, lasso: float = 0.0):
+        if degree < 1:
+            raise ValueError(f"degree must be >= 1, got {degree}.")
+        self.degree = degree
+        self.ridge = ridge
+        self.lasso = lasso
+        self.feature_set = "v1"   # which src.features definition the training features came from
+        self.feature_mean = None
+        self.feature_std = None
+        self.coeffs_x = None
+        self.coeffs_y = None
+        self.gain_x = np.array([1.0, 0.0])   # (slope, intercept)
+        self.gain_y = np.array([1.0, 0.0])
 
+    @property
+    def is_fitted(self) -> bool:
+        return self.coeffs_x is not None
 
-# --- Diagnostics -----------------------------------------------------------
+    # --- Design matrices ---------------------------------------------------
 
-def print_feature_diagnostics(feature_matrix, screen_points):
-    """Print per-feature variance and per-feature correlation with targets.
+    def _design_matrix(self, scaled_features, idxs):
+        """Columns: intercept + every monomial of the selected features up to `degree`."""
+        sub = scaled_features[:, list(idxs)]
+        columns = [np.ones(sub.shape[0])]
+        for d in range(1, self.degree + 1):
+            for combo in combinations_with_replacement(range(sub.shape[1]), d):
+                columns.append(np.prod(sub[:, combo], axis=1))
+        return np.column_stack(columns)
 
-    Helpful for understanding which features drive each axis, and for
-    diagnosing near-constant columns (a sign of head-still calibration).
-    """
-    F = np.asarray(feature_matrix, dtype=np.float64)
-    T = np.asarray(screen_points, dtype=np.float64)
-    names = ["lx", "ly", "rx", "ry", "yaw", "pitch", "roll"]
-    print("\n── Feature diagnostics ──────────────────────────────")
-    print(f"{'feature':>8}  {'std':>8}  {'corr→X':>8}  {'corr→Y':>8}")
-    for i, name in enumerate(names):
-        col = F[:, i]
-        std = float(np.std(col))
-        cx = float(np.corrcoef(col, T[:, 0])[0, 1]) if std > 1e-9 else float("nan")
-        cy = float(np.corrcoef(col, T[:, 1])[0, 1]) if std > 1e-9 else float("nan")
-        flag = "  ← LOW VARIANCE" if std < 1e-4 else ""
-        print(f"{name:>8}  {std:>8.5f}  {cx:>+8.3f}  {cy:>+8.3f}{flag}")
-    print("─────────────────────────────────────────────────────\n")
+    def _scale(self, features):
+        return (features - self.feature_mean) / self.feature_std
 
+    def _ridge_solve(self, design, target):
+        if self.lasso > 0.0:
+            from sklearn.linear_model import Lasso   # imported here: only needed when the L1 penalty is used
+            solver = Lasso(alpha=self.lasso, fit_intercept=True, max_iter=100000, tol=1e-6, precompute=True)
+            solver.fit(design[:, 1:], target)         # column 0 is the intercept: handled by fit_intercept
+            return np.concatenate([[solver.intercept_], solver.coef_])
+        if self.ridge <= 0.0:
+            weights, *_ = np.linalg.lstsq(design, target, rcond=None)
+            return weights
+        reg = self.ridge * np.eye(design.shape[1])
+        reg[0, 0] = 0.0
+        return np.linalg.solve(design.T @ design + reg, design.T @ target)
 
-# --- Solver ----------------------------------------------------------------
+    # --- Fit / predict -----------------------------------------------------
 
-def _ridge_solve(A, b, ridge):
-    if ridge <= 0.0:
-        w, *_ = np.linalg.lstsq(A, b, rcond=None)
-        return w
-    n = A.shape[1]
-    reg = ridge * np.eye(n)
-    reg[0, 0] = 0.0
-    return np.linalg.solve(A.T @ A + reg, A.T @ b)
+    def fit(self, features, targets):
+        """Fit on (N, 7) features and (N, 2) screen-pixel targets."""
+        feats = np.asarray(features, dtype=np.float64)
+        targs = np.asarray(targets, dtype=np.float64)
 
+        if feats.shape[0] < 3:
+            raise ValueError(f"Need >= 3 calibration points, got {feats.shape[0]}.")
+        if feats.shape[1] != len(self.FEATURE_NAMES):
+            raise ValueError(f"Expected 7-dim features, got {feats.shape[1]}-dim.")
 
-# --- Public API ------------------------------------------------------------
+        self.feature_mean = feats.mean(axis=0)
+        self.feature_std = feats.std(axis=0)
+        self.feature_std[self.feature_std == 0] = 1.0
+        scaled = self._scale(feats)
 
-def fit_polynomial(gaze_features, screen_points, ridge=1e-3):
-    """Fit gaze -> (screen_x, screen_y) with per-axis design matrices.
+        design_x = self._design_matrix(scaled, self.X_FEATURE_IDXS)
+        design_y = self._design_matrix(scaled, self.Y_FEATURE_IDXS)
+        self.coeffs_x = self._ridge_solve(design_x, targs[:, 0])
+        self.coeffs_y = self._ridge_solve(design_y, targs[:, 1])
 
-    Returns a dict with:
-        coeffs_x, coeffs_y  : (6,) weight vectors
-        gain_x, gain_y      : (slope, intercept) linear gain corrections
-                              applied at inference time so predictions span
-                              the full screen range.
-    """
-    F = np.asarray(gaze_features, dtype=np.float64)
-    T = np.asarray(screen_points, dtype=np.float64)
+        # Gain correction: screen ~ slope * raw_pred + intercept
+        self.gain_x = np.polyfit(design_x @ self.coeffs_x, targs[:, 0], 1)
+        self.gain_y = np.polyfit(design_y @ self.coeffs_y, targs[:, 1], 1)
+        return self
 
-    if F.shape[0] < 3:
-        raise ValueError(f"Need ≥ 3 calibration points, got {F.shape[0]}.")
-    if F.shape[1] != 7:
-        raise ValueError(f"Expected 7-dim features, got {F.shape[1]}-dim.")
+    def predict(self, features):
+        """Map features to screen px. (7,) -> (2,) ; (N, 7) -> (N, 2)."""
+        if not self.is_fitted:
+            raise RuntimeError("OLS model is not fitted.")
+        feats = np.asarray(features, dtype=np.float64)
+        single = feats.ndim == 1
+        scaled = self._scale(np.atleast_2d(feats))
 
-    Ax, Ay = build_design_matrices(F)
-    coeffs_x = _ridge_solve(Ax, T[:, 0], ridge)
-    coeffs_y = _ridge_solve(Ay, T[:, 1], ridge)
+        raw_x = self._design_matrix(scaled, self.X_FEATURE_IDXS) @ self.coeffs_x
+        raw_y = self._design_matrix(scaled, self.Y_FEATURE_IDXS) @ self.coeffs_y
+        out = np.column_stack([
+            self.gain_x[0] * raw_x + self.gain_x[1],
+            self.gain_y[0] * raw_y + self.gain_y[1],
+        ])
+        return out[0] if single else out
 
-    # --- gain correction ---------------------------------------------------
-    # Fit a 1-D linear map  screen ≈ slope * raw_pred + intercept
-    # from raw predictions back to targets. This absorbs any systematic
-    # compression (the slope≈0.5 problem).
-    raw_px = Ax @ coeffs_x
-    raw_py = Ay @ coeffs_y
-    gain_x = np.polyfit(raw_px, T[:, 0], 1)   # [slope, intercept]
-    gain_y = np.polyfit(raw_py, T[:, 1], 1)
+    def residuals(self, features, targets):
+        """Per-point absolute (x, y) and 2D Euclidean residuals in px."""
+        diff = self.predict(features) - np.asarray(targets, dtype=np.float64)
+        return np.abs(diff[:, 0]), np.abs(diff[:, 1]), np.hypot(diff[:, 0], diff[:, 1])
 
-    return {
-        "coeffs_x": coeffs_x,
-        "coeffs_y": coeffs_y,
-        "gain_x":   gain_x,
-        "gain_y":   gain_y,
-    }
+    # --- Persistence -------------------------------------------------------
 
-
-def apply_polynomial(features, model):
-    """Map a 7D feature vector to a gain-corrected (screen_x, screen_y)."""
-    row_x = _design_row_x(features)
-    row_y = _design_row_y(features)
-    raw_x = float(np.dot(row_x, model["coeffs_x"]))
-    raw_y = float(np.dot(row_y, model["coeffs_y"]))
-    sx, ix = model["gain_x"]
-    sy, iy = model["gain_y"]
-    return float(sx * raw_x + ix), float(sy * raw_y + iy)
-
-
-def save_coefficients(path, model):
-    """Save the full model dict to an .npz file."""
-    np.savez(
-        path,
-        coeffs_x=model["coeffs_x"],
-        coeffs_y=model["coeffs_y"],
-        gain_x=model["gain_x"],
-        gain_y=model["gain_y"],
-    )
-
-
-def load_coefficients(path):
-    """Load a model dict. Raises KeyError for old 1-D calibration files."""
-    data = np.load(path)
-    if "coeffs_y" not in data.files:
-        raise KeyError(
-            f"{path} is from the old 1D model. Re-run `python -m src.calibration`."
+    def save(self, path):
+        np.savez(
+            path,
+            degree=self.degree, ridge=self.ridge, lasso=self.lasso, feature_set=self.feature_set,
+            feature_mean=self.feature_mean, feature_std=self.feature_std,
+            coeffs_x=self.coeffs_x, coeffs_y=self.coeffs_y,
+            gain_x=self.gain_x, gain_y=self.gain_y,
         )
-    gain_x = data["gain_x"] if "gain_x" in data.files else np.array([1.0, 0.0])
-    gain_y = data["gain_y"] if "gain_y" in data.files else np.array([1.0, 0.0])
-    return {
-        "coeffs_x": data["coeffs_x"],
-        "coeffs_y": data["coeffs_y"],
-        "gain_x":   gain_x,
-        "gain_y":   gain_y,
-    }
+
+    @classmethod
+    def load(cls, path):
+        data = np.load(path)
+        if "feature_mean" not in data.files:
+            raise KeyError(
+                f"{path} was saved by an older model format. "
+                "Re-run `python -m src.calibration`."
+            )
+        model = cls(degree=int(data["degree"]), ridge=float(data["ridge"]),
+                    lasso=float(data["lasso"]) if "lasso" in data.files else 0.0)
+        model.feature_set = str(data["feature_set"]) if "feature_set" in data.files else "v1"
+        model.feature_mean = data["feature_mean"]
+        model.feature_std = data["feature_std"]
+        model.coeffs_x = data["coeffs_x"]
+        model.coeffs_y = data["coeffs_y"]
+        model.gain_x = data["gain_x"]
+        model.gain_y = data["gain_y"]
+        return model
+
+    # --- Diagnostics -------------------------------------------------------
+
+    @classmethod
+    def print_feature_diagnostics(cls, features, targets):
+        """Print per-feature std and correlation with the screen targets.
+
+        Useful to spot near-constant columns (a sign of head-still calibration).
+        """
+        feats = np.asarray(features, dtype=np.float64)
+        targs = np.asarray(targets, dtype=np.float64)
+        print("\n-- Feature diagnostics -----------------------------")
+        print(f"{'feature':>8}  {'std':>8}  {'corr->X':>8}  {'corr->Y':>8}")
+        for i, name in enumerate(cls.FEATURE_NAMES):
+            col = feats[:, i]
+            std = float(np.std(col))
+            cx = float(np.corrcoef(col, targs[:, 0])[0, 1]) if std > 1e-9 else float("nan")
+            cy = float(np.corrcoef(col, targs[:, 1])[0, 1]) if std > 1e-9 else float("nan")
+            flag = "  <- LOW VARIANCE" if std < 1e-4 else ""
+            print(f"{name:>8}  {std:>8.5f}  {cx:>+8.3f}  {cy:>+8.3f}{flag}")
+        print("----------------------------------------------------\n")

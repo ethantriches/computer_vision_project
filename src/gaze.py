@@ -113,10 +113,11 @@ def draw_debug_overlay(frame, face, length=50):
                           (face["right_iris"], norm_R)):
         yaw_ang = calculate_yaw(norm[0])
         pitch_ang = calculate_pitch(norm[1])
+        start = (int(round(iris_pt[0])), int(round(iris_pt[1])))   # landmarks are sub-pixel floats
         end = (int(iris_pt[0] + length * np.sin(yaw_ang)),
                int(iris_pt[1] - length * np.sin(pitch_ang)))
-        cv2.arrowedLine(frame, iris_pt, end, (0, 0, 255), 2)
-        cv2.circle(frame, iris_pt, 5, (0, 255, 0), -1)
+        cv2.arrowedLine(frame, start, end, (0, 0, 255), 2)
+        cv2.circle(frame, start, 5, (0, 255, 0), -1)
     cv2.putText(
         frame,
         f"yaw={np.degrees(face['yaw']):+.1f} "

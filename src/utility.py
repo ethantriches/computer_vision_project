@@ -1,15 +1,31 @@
 import os
 import random
 import tkinter as tk
+
+import cv2
 import numpy as np
 
 
 IMAGES_DIR = "data/images"
+CAMERA_WIDTH, CAMERA_HEIGHT = 1280, 720   # requested webcam resolution
+
+
+def open_camera(index: int = 0):
+    """Open the webcam and request CAMERA_WIDTH x CAMERA_HEIGHT.
+
+    More pixels on the eye means finer iris/eyelid positions. A camera that does not support the
+    size keeps its own default, so always read the real size from the frames.
+    """
+    cap = cv2.VideoCapture(index)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+    return cap
 
 
 def save_figure(fig, filename: str) -> str:
-    os.makedirs(IMAGES_DIR, exist_ok=True)
-    path = os.path.join(IMAGES_DIR, filename)
+    # A bare filename goes to IMAGES_DIR; a filename that includes a directory is used as given.
+    path = filename if os.path.dirname(filename) else os.path.join(IMAGES_DIR, filename)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     fig.savefig(path, bbox_inches="tight")
     print(f"Saved figure: {path}")
     return path
